@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from uma_assistant.devices.base import NormalizedPoint
+from uma_assistant.domain.layout import display_mode_label, normalize_display_mode
 from uma_assistant.recognition.image_analysis import captured_to_bgr, crop_region, difference_hash
 from uma_assistant.recognition.uma_pages import classify_uma_page, compact_ocr_text, is_support_detail_text, normalize_ocr_marks
 from uma_assistant.runtime.screenshots import crop_rgb_png, save_bgra_png
@@ -82,6 +83,7 @@ class VisionInventoryScanner:
         event_log=None,
         control=None,
         fingerprint_index=None,
+        display_mode: str = "landscape",
     ) -> None:
         self.llm_client = llm_client
         self.max_screens = max(1, int(max_screens))
@@ -97,6 +99,11 @@ class VisionInventoryScanner:
         self.event_log = event_log
         self.control = control
         self.fingerprint_index = fingerprint_index
+        self.display_mode = normalize_display_mode(display_mode)
+        if self.display_mode == "portrait" and self.ui_pack is None:
+            raise InventoryScanError(
+                f"缺少已标定的{display_mode_label(self.display_mode)} UI 素材包，已取消扫描"
+            )
 
     def _event(self, kind: str, message: str, **details) -> None:
         if self.event_log is not None:
@@ -108,9 +115,24 @@ class VisionInventoryScanner:
 
     def _point(self, name: str, default: tuple[float, float]) -> NormalizedPoint:
         if self.ui_pack is not None:
-            x, y = self.ui_pack.point(name, default)
-            return NormalizedPoint(x, y)
+            if name in self.ui_pack.points:
+                x, y = self.ui_pack.points[name]
+                return NormalizedPoint(x, y)
+            if self.display_mode == "portrait":
+                raise InventoryScanError(f"{display_mode_label(self.display_mode)}素材包缺少点位：{name}")
+        elif self.display_mode == "portrait":
+            raise InventoryScanError(f"缺少{display_mode_label(self.display_mode)} UI 素材包点位")
         return NormalizedPoint(*default)
+
+    def _box(self, name: str, default: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+        if self.ui_pack is not None:
+            if name in self.ui_pack.boxes:
+                return self.ui_pack.boxes[name]
+            if self.display_mode == "portrait":
+                raise InventoryScanError(f"{display_mode_label(self.display_mode)}素材包缺少区域：{name}")
+        elif self.display_mode == "portrait":
+            raise InventoryScanError(f"缺少{display_mode_label(self.display_mode)} UI 素材包区域")
+        return default
 
     def _click(self, backend, name: str, default: tuple[float, float], label: str, expected_page: str = "") -> None:
         point = self._point(name, default)
@@ -329,7 +351,7 @@ class VisionInventoryScanner:
                 result.stopped_reason = "max_screens"
                 break
             self._checkpoint(f"scan:before_scroll:{screen_index + 1}")
-            backend.scroll(NormalizedPoint(0.50, 0.65), "down", amount=3)
+            backend.scroll(self._point("inventory.scroll", (0.50, 0.65)), "down", amount=3)
             time.sleep(self.settle_seconds)
         if not result.stopped_reason:
             result.stopped_reason = "max_screens"
@@ -422,11 +444,16 @@ class VisionInventoryScanner:
         crop = crop_rgb_png(
             screenshot,
             directory / f"scan-support-detail-{index + 1:04d}-crop.png",
-            SUPPORT_DETAIL_CROP,
+            self._box("support_detail.crop", SUPPORT_DETAIL_CROP),
         )
         ocr_hint, ocr_text = self._detail_ocr_context(screenshot)
         try:
-            art_fingerprint = difference_hash(crop_region(captured_to_bgr(captured), SUPPORT_DETAIL_ART_CROP))
+            art_fingerprint = difference_hash(
+                crop_region(
+                    captured_to_bgr(captured),
+                    self._box("support_detail.art", SUPPORT_DETAIL_ART_CROP),
+                )
+            )
         except Exception:
             art_fingerprint = ""
         fingerprint_hint = ""

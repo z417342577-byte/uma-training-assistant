@@ -52,20 +52,26 @@ class AccountProfileCaptureResult:
 
 
 class AccountIdentificationWorkflow:
-    def __init__(self, reader: ProfileOcrReader | None = None, click_executor=None) -> None:
+    def __init__(
+        self,
+        reader: ProfileOcrReader | None = None,
+        click_executor=None,
+        profile_button: NormalizedPoint | None = None,
+    ) -> None:
         self.reader = reader or ProfileOcrReader()
         self.click_executor = click_executor
+        self.profile_button = profile_button or PROFILE_MENU_BUTTON
 
     def _click_profile_button(self, backend) -> None:
         if self.click_executor is not None:
             self.click_executor.click(
-                PROFILE_MENU_BUTTON,
+                self.profile_button,
                 action_id="account.open_profile",
                 label="点击“プロフィール/トレーナー名刺”打开资料页",
                 expected_page="home_menu",
             )
         else:
-            backend.tap(PROFILE_MENU_BUTTON)
+            backend.tap(self.profile_button)
 
     def read_current_or_open_profile(self, backend, screenshots_dir: str | Path) -> AccountProfileCaptureResult:
         directory = Path(screenshots_dir)

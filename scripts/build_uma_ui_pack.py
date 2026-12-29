@@ -47,6 +47,7 @@ TEMPLATES = [
 
 POINTS = {
     "home.menu_button": [0.955, 0.90],
+    "home.bottom_button": [0.287, 0.955],
     "home.held_items_button": [0.62, 0.145],
     "home.profile_button": [0.79, 0.145],
     "home.trainer_ability_button": [0.79, 0.42],
@@ -63,6 +64,7 @@ POINTS = {
     "support_list.back": [0.12, 0.85],
     "support_detail.next_arrow": [0.429, 0.201],
     "support_detail.close": [0.276, 0.923],
+    "inventory.scroll": [0.50, 0.65],
     "display_settings.cancel": [0.21, 0.92],
     "display_settings.ok": [0.36, 0.92],
     "display_settings.reset": [0.36, 0.84],
@@ -74,10 +76,44 @@ BOXES = {
     "character_list.grid": [0.13, 0.08, 0.31, 0.67],
     "hall_list.grid": [0.13, 0.08, 0.31, 0.68],
     "support_detail.info": [0.115, 0.04, 0.36, 0.90],
+    "support_detail.crop": [0.115, 0.04, 0.36, 0.90],
+    "support_detail.art": [0.14, 0.11, 0.105, 0.21],
     "profile.trainer_id": [0.255, 0.285, 0.12, 0.04],
     "profile.trainer_name": [0.22, 0.05, 0.11, 0.085],
     "display_settings.dialog": [0.13, 0.05, 0.32, 0.93],
     "items.list": [0.14, 0.15, 0.30, 0.68],
+}
+
+PORTRAIT_REQUIRED_TEMPLATES = {
+    "Common.MenuTitle",
+    "Menu.ProfileButton",
+    "TrainingMenu.FormationEntry",
+    "TrainingMenu.SupportCardsButton",
+    "SupportMenu.ListButton",
+    "SupportCardList.Title",
+    "SupportCardDetail.Title",
+    "SupportCardDetail.NextArrow",
+    "SupportCardDetail.CloseButton",
+    "Profile.Title",
+}
+
+PORTRAIT_REQUIRED_POINTS = {
+    "home.menu_button",
+    "home.bottom_button",
+    "home.profile_button",
+    "home.formation_entry",
+    "training.support_button",
+    "support_menu.list_button",
+    "support_list.first_card",
+    "support_list.back",
+    "support_detail.next_arrow",
+    "support_detail.close",
+    "inventory.scroll",
+}
+
+PORTRAIT_REQUIRED_BOXES = {
+    "support_detail.crop",
+    "support_detail.art",
 }
 
 
@@ -85,14 +121,68 @@ def _safe_json(path: Path, data: dict) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _load_layout_config(path: str | Path) -> tuple[list[tuple], dict, dict]:
+    config_path = Path(path).resolve()
+    data = json.loads(config_path.read_text(encoding="utf-8"))
+    raw_templates = data.get("templates", [])
+    templates: list[tuple] = []
+    if isinstance(raw_templates, dict):
+        for name, entry in raw_templates.items():
+            templates.append(
+                (
+                    str(name),
+                    str(entry["source"]),
+                    tuple(float(value) for value in entry["box"]),
+                    str(entry.get("page", "")),
+                    str(entry.get("description", "")),
+                )
+            )
+    else:
+        for entry in raw_templates:
+            templates.append(
+                (
+                    str(entry["name"]),
+                    str(entry["source"]),
+                    tuple(float(value) for value in entry["box"]),
+                    str(entry.get("page", "")),
+                    str(entry.get("description", "")),
+                )
+            )
+    points = {str(key): [float(value[0]), float(value[1])] for key, value in (data.get("points") or {}).items()}
+    boxes = {
+        str(key): [float(value[0]), float(value[1]), float(value[2]), float(value[3])]
+        for key, value in (data.get("boxes") or {}).items()
+    }
+    return templates, points, boxes
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build Uma Musume local UI recognition asset pack")
     parser.add_argument("--capture-dir", default="data/reference-captures/uma")
     parser.add_argument("--output-root", default="data/shared/assets-pack")
     parser.add_argument("--version", default="2026.12.29.1")
+    parser.add_argument("--display-mode", choices=("landscape", "portrait"), default="landscape")
+    parser.add_argument("--layout-config", default="")
     args = parser.parse_args()
+    templates = TEMPLATES
+    points = POINTS
+    boxes = BOXES
+    if args.layout_config:
+        templates, points, boxes = _load_layout_config(args.layout_config)
+    elif args.display_mode == "portrait":
+        raise SystemExit("竖屏素材包必须通过 --layout-config 提供独立的模板裁剪框、点位和区域")
+    if args.display_mode == "portrait":
+        missing_templates = sorted(PORTRAIT_REQUIRED_TEMPLATES - {item[0] for item in templates})
+        missing_points = sorted(PORTRAIT_REQUIRED_POINTS - set(points))
+        missing_boxes = sorted(PORTRAIT_REQUIRED_BOXES - set(boxes))
+        if missing_templates or missing_points or missing_boxes:
+            raise SystemExit(
+                "竖屏素材包缺少必要标定；"
+                f"模板={missing_templates or '无'}，点位={missing_points or '无'}，区域={missing_boxes or '无'}"
+            )
     capture_dir = Path(args.capture_dir).resolve()
-    output = Path(args.output_root).resolve() / f"uma-ui-{args.version}"
+    folder_name = f"uma-ui-{args.version}" if args.display_mode == "landscape" else f"uma-ui-{args.version}-{args.display_mode}"
+    output = Path(args.output_root).resolve() / folder_name
     templates_dir = output / "templates"
     templates_dir.mkdir(parents=True, exist_ok=True)
     for stale in templates_dir.glob("*.png"):
@@ -101,7 +191,7 @@ def main() -> int:
     if crop_script is None:
         raise SystemExit("缺少 crop_image.ps1")
     template_index = {}
-    for name, source_name, box, page, description in TEMPLATES:
+    for name, source_name, box, page, description in templates:
         source = capture_dir / source_name
         if not source.is_file():
             print(f"skip missing source: {source_name} -> {name}")
@@ -130,25 +220,32 @@ def main() -> int:
         }
     template_data = {
         "schema": "uma.ui.templates.v1",
+        "display_mode": args.display_mode,
         "coordinate_space": "normalized_game_client",
         "templates": template_index,
-        "points": POINTS,
-        "boxes": BOXES,
+        "points": points,
+        "boxes": boxes,
     }
     _safe_json(output / "templates.json", template_data)
-    _safe_json(output / "layout.json", {"schema": "uma.ui.layout.v1", "points": POINTS, "boxes": BOXES})
+    _safe_json(
+        output / "layout.json",
+        {"schema": "uma.ui.layout.v1", "display_mode": args.display_mode, "points": points, "boxes": boxes},
+    )
     manifest = {
         "schema": "uma.ui.pack.v1",
         "pack_version": args.version,
         "client": "UmamusumePrettyDerby_Jpn",
+        "display_mode": args.display_mode,
+        "calibrated": True,
         "built_at": datetime.now(timezone.utc).isoformat(),
-        "counts": {"templates": len(template_index), "points": len(POINTS), "boxes": len(BOXES)},
+        "counts": {"templates": len(template_index), "points": len(points), "boxes": len(boxes)},
         "usage": "local_recognition_only",
         "redistribution": "Game-derived image crops require rights-holder permission before redistribution.",
     }
     _safe_json(output / "manifest.json", manifest)
     (output / "README.md").write_text(
         "# Uma UI recognition pack\n\n"
+        f"Display mode: `{args.display_mode}`.\n\n"
         "Generated locally from project-owned game captures for the assistant's account registration, "
         "inventory scan, formation navigation, filter settings and stamina recovery flows. "
         "Only the TP recovery item Toughness 30 is included; RP race points and unrelated inventory items are excluded.\n\n"

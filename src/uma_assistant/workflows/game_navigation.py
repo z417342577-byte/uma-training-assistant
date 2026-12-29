@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from uma_assistant.devices.base import NormalizedPoint
+from uma_assistant.domain.layout import display_mode_label, normalize_display_mode
 from uma_assistant.recognition.image_analysis import UiTemplateMatcher
 from uma_assistant.recognition.uma_pages import classify_ocr_lines, compact_ocr_text
 from uma_assistant.runtime.screenshots import save_bgra_png
@@ -52,6 +53,7 @@ class GamePageNavigator:
         screenshots_dir: str | Path,
         *,
         ui_pack=None,
+        display_mode: str = "landscape",
         template_matcher: UiTemplateMatcher | None = None,
         use_visual_templates: bool = True,
         event_log=None,
@@ -69,6 +71,11 @@ class GamePageNavigator:
         self.ocr_engine = ocr_engine
         self.screenshots_dir = Path(screenshots_dir)
         self.ui_pack = ui_pack
+        self.display_mode = normalize_display_mode(display_mode)
+        if self.display_mode == "portrait" and self.ui_pack is None and observer is None:
+            raise NavigationError(
+                f"缺少已标定的{display_mode_label(self.display_mode)} UI 素材包，已取消自动导航"
+            )
         self.template_matcher = template_matcher
         if self.template_matcher is None and ui_pack is not None and use_visual_templates:
             self.template_matcher = UiTemplateMatcher(ui_pack)
@@ -130,6 +137,7 @@ class GamePageNavigator:
                 "navigation.observed",
                 "页面导航观察",
                 capture_index=self._capture_index,
+                display_mode=self.display_mode,
                 page=observed.page,
                 ocr_page=ocr_page,
                 visual_page=visual_page,
@@ -141,8 +149,17 @@ class GamePageNavigator:
 
     def _point(self, action: NavigationClick) -> NormalizedPoint:
         if self.ui_pack is not None:
-            x, y = self.ui_pack.point(action.point_name, action.fallback)
+            if action.point_name in self.ui_pack.points:
+                x, y = self.ui_pack.points[action.point_name]
+            elif self.display_mode == "portrait":
+                raise NavigationError(
+                    f"{display_mode_label(self.display_mode)}素材包缺少点位：{action.point_name}"
+                )
+            else:
+                x, y = action.fallback
             return NormalizedPoint(x, y)
+        if self.display_mode == "portrait":
+            raise NavigationError(f"缺少{display_mode_label(self.display_mode)} UI 素材包点位")
         return NormalizedPoint(*action.fallback)
 
     def _click(self, action: NavigationClick, current_page: str) -> None:

@@ -40,6 +40,9 @@ class UiPackTests(unittest.TestCase):
         self.assertTrue(pack.template_path("Sample.Button").is_file())
         self.assertEqual(pack.point("sample.click"), (0.25, 0.75))
         self.assertEqual(pack.boxes["sample.box"], (0.1, 0.2, 0.3, 0.4))
+        self.assertEqual(pack.box("sample.box"), (0.1, 0.2, 0.3, 0.4))
+        self.assertEqual(pack.display_mode, "landscape")
+        self.assertTrue(pack.calibrated)
 
     def test_missing_template_file_is_rejected(self) -> None:
         (self.root / "templates" / "sample.png").unlink()

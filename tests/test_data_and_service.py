@@ -40,6 +40,7 @@ class DataAndServiceTests(unittest.TestCase):
         settings = AssistantSettings(
             startup_backend_id="steam_pc",
             startup_device_id="steam:1:2",
+            display_mode="portrait",
             auto_reconnect=False,
             reconnect_interval_seconds=9,
             llm_scan_enabled=True,
@@ -49,6 +50,7 @@ class DataAndServiceTests(unittest.TestCase):
         self.service.save_settings(settings)
         loaded = self.service.settings()
         self.assertEqual(loaded.startup_device_id, "steam:1:2")
+        self.assertEqual(loaded.display_mode, "portrait")
         self.assertFalse(loaded.auto_reconnect)
         self.assertEqual(loaded.reconnect_interval_seconds, 9)
         self.assertTrue(loaded.llm_scan_enabled)

@@ -8,6 +8,7 @@ from .enums import (
     BackendFamily,
     BackendStatus,
     DeviceKind,
+    GameDisplayMode,
     NoItemPolicy,
     ScopeStatus,
     SelectionMode,
@@ -85,6 +86,7 @@ class ExecutionTarget:
     device_profile_id: str = ""
     device_profile_version: int = 1
     viewport_profile_id: str = ""
+    display_mode: str = ""
 
 
 @dataclass(slots=True)
@@ -152,6 +154,7 @@ class StaminaItemStock:
 class AssistantSettings:
     startup_backend_id: str = "steam_pc"
     startup_device_id: str = ""
+    display_mode: str = GameDisplayMode.LANDSCAPE.value
     auto_reconnect: bool = True
     reconnect_interval_seconds: int = 5
     max_wait_seconds: int = 60

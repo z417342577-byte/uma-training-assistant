@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from uma_assistant.domain.layout import normalize_display_mode
+
 
 class UiPackError(RuntimeError):
     pass
@@ -33,6 +35,14 @@ class UiPack:
     def version(self) -> str:
         return str(self.manifest.get("pack_version", ""))
 
+    @property
+    def display_mode(self) -> str:
+        return normalize_display_mode(self.manifest.get("display_mode") or self.manifest.get("orientation"))
+
+    @property
+    def calibrated(self) -> bool:
+        return bool(self.manifest.get("calibrated", True))
+
     def template_path(self, name: str) -> Path:
         template = self.templates.get(name)
         if template is None:
@@ -42,6 +52,17 @@ class UiPack:
     def point(self, name: str, default: tuple[float, float] | None = None) -> tuple[float, float]:
         if name in self.points:
             return self.points[name]
+        if default is not None:
+            return default
+        raise KeyError(name)
+
+    def box(
+        self,
+        name: str,
+        default: tuple[float, float, float, float] | None = None,
+    ) -> tuple[float, float, float, float]:
+        if name in self.boxes:
+            return self.boxes[name]
         if default is not None:
             return default
         raise KeyError(name)

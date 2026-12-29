@@ -183,6 +183,8 @@ Steam 设备列表只保留可见且有有效客户区的游戏主窗口，不�
 
 本机 UI 识别素材包位于 `data\shared\assets-pack\uma-ui-<版本>`，由 `scripts/build_uma_ui_pack.py` 从实机参考截图裁剪生成，包含 `manifest.json`、`templates.json`、`layout.json` 和模板 PNG。当前只收录本助手流程实际需要的账号资料、育成编成入口、三类库存列表、支援卡详情、显示筛选／排序及体力道具界面；持有物仅保留育成训练消耗的 TP 恢复道具 `タフネス30`，不收录用于比赛的 RP 恢复道具或其他无关道具。程序通过 `UiPack` 读取素材包，并优先使用其中的导航点位；游戏衍生截图仍留在被 Git 忽略的 `data` 目录，不进入 GitHub 源码库。
 
+“助手设置 → 游戏与账号 → 游戏画面模式”可以切换横屏（右侧常驻菜单布局）和竖屏（标准竖屏布局）。横屏素材包是当前已标定版本；竖屏必须使用独立模板、点位和裁剪区域构建 `display_mode=portrait` 素材包。程序会检查游戏视口宽高与设置方向是否一致，竖屏缺少已标定素材包或横竖屏设置不符时会安全暂停，不会复用横屏坐标误点。竖屏截图与 `layout.json` 标定流程见 [docs/portrait-ui-calibration.md](docs/portrait-ui-calibration.md)。
+
 当前版本已增加 Windows DPAPI 本机凭据存储：在设置页输入的 API Key 使用当前 Windows 用户的 DPAPI 加密，保存在 `data\secrets`，界面和日志只显示是否已保存；环境变量仍作为备用来源。
 
 Windows OCR 使用常驻 PowerShell/WinRT 服务：Python 通过 `CREATE_NO_WINDOW` 隐藏启动一次 PowerShell，后续通过 stdin/stdout 单行 JSON 发送图片路径、裁剪区域和语言；PowerShell 内按语言缓存 `OcrEngine`，进程意外退出时 Python 会自动重启并重试当前识别请求，不新增第三方依赖。

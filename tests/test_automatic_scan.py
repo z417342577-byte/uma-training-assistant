@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from uma_assistant.recognition.inventory_scanner import InventoryScanResult
 from uma_assistant.recognition.profile import ProfileReadResult
+from uma_assistant.devices.base import ViewportGeometry
 from uma_assistant.runtime.paths import AppPaths
 from uma_assistant.service import AppService
 from uma_assistant.workflows.game_navigation import ObservedPage
@@ -31,7 +32,10 @@ class AutomaticSupportScanTests(unittest.TestCase):
         settings.llm_model = "vision-test"
         self.service.save_settings(settings)
 
-        backend = SimpleNamespace(capabilities=SimpleNamespace(min_action_interval_ms=0))
+        backend = SimpleNamespace(
+            capabilities=SimpleNamespace(min_action_interval_ms=0),
+            get_viewport_geometry=lambda: ViewportGeometry(1881, 1058),
+        )
         events: list[str] = []
         scanned: list[str] = []
 

@@ -16,6 +16,7 @@ from tkinter import ttk
 
 from uma_assistant.data.catalog import load_catalog_package
 from uma_assistant.domain.enums import NoItemPolicy, SelectionMode, StaminaTriggerMode
+from uma_assistant.domain.layout import display_mode_label, normalize_display_mode
 from uma_assistant.domain.models import (
     AssistantSettings,
     DeviceProfile,
@@ -371,7 +372,12 @@ class TaskPage(BasePage):
         else:
             device_id = device.device_id
         selection_mode = SelectionMode.FIXED if backend_id or device_id else SelectionMode.FOLLOW_STARTUP
-        target = ExecutionTarget(selection_mode=selection_mode, backend_id=backend_id, device_id=device_id)
+        target = ExecutionTarget(
+            selection_mode=selection_mode,
+            backend_id=backend_id,
+            device_id=device_id,
+            display_mode=self.service.settings().display_mode,
+        )
         if self.current_task:
             task = self.current_task
             task.task_version += 1
@@ -1157,7 +1163,12 @@ class DevicePage(BasePage):
             return
         result = self.service.test_device(backend_id, device.device_id)
         if result.ok:
-            messagebox.showinfo("连接成功", f"视口：{result.details.get('viewport')}\n格式：{result.details.get('capture_format')}\nDPI 比例：{result.details.get('dpi_scale')}", parent=self)
+            warning = ("\n提示：" + "\n".join(result.warnings)) if result.warnings else ""
+            messagebox.showinfo(
+                "连接成功",
+                f"视口：{result.details.get('viewport')}\n格式：{result.details.get('capture_format')}\nDPI 比例：{result.details.get('dpi_scale')}{warning}",
+                parent=self,
+            )
         else:
             messagebox.showerror("连接失败", "\n".join(result.errors), parent=self)
 
@@ -1412,7 +1423,11 @@ class RuntimePage(BasePage):
             account_line = f"账号：{shown['display_name']} · ID {shown.get('trainer_id') or '—'}" if shown else "账号：待通过训练员 ID 与昵称识别"
             if account is None and current_account:
                 account_line += "（已登记为当前账号）"
-            self.task_summary.configure(text=f"平台：{task.execution_target.backend_id or self.service.settings().startup_backend_id}\n{account_line}\n最大轮数：{task.max_rounds} · 单场闹钟上限：{task.max_alarm_per_run}")
+            mode = display_mode_label(task.execution_target.display_mode or self.service.settings().display_mode)
+            self.task_summary.configure(
+                text=f"平台：{task.execution_target.backend_id or self.service.settings().startup_backend_id} · {mode}\n"
+                f"{account_line}\n最大轮数：{task.max_rounds} · 单场闹钟上限：{task.max_alarm_per_run}"
+            )
         latest = self.service.runs.latest()
         self.recent_text.configure(state="normal")
         self.recent_text.delete("1.0", "end")
@@ -1860,6 +1875,10 @@ class SettingsPage(BasePage):
         ("OpenRouter", "openrouter", "https://openrouter.ai/api/v1"),
         ("自定义（OpenAI 兼容）", "openai_compatible", ""),
     ]
+    DISPLAY_MODE_CHOICES = [
+        (display_mode_label("landscape"), "landscape"),
+        (display_mode_label("portrait"), "portrait"),
+    ]
 
     def __init__(self, parent, app):
         super().__init__(parent, app)
@@ -1871,6 +1890,7 @@ class SettingsPage(BasePage):
                 "llm_base_url", "llm_model", "llm_api_key_env", "llm_timeout", "api_key_input",
                 "scan_parse_attempts", "scan_page_retries", "scan_consecutive_failures",
                 "scan_navigation_probes", "scan_navigation_retries", "scan_wait_seconds",
+                "display_mode",
             )
         }
         self.auto_reconnect = tk.BooleanVar(value=True)
@@ -1991,10 +2011,19 @@ class SettingsPage(BasePage):
         ttk.Label(card, text="启动设备", style="Card.TLabel").grid(row=2, column=0, sticky="w", padx=18, pady=7)
         self.device_combo = ttk.Combobox(card, textvariable=self.vars["device"], state="readonly", width=46)
         self.device_combo.grid(row=2, column=1, sticky="w", padx=18, pady=7)
-        ttk.Checkbutton(card, text="断线后自动重连", variable=self.auto_reconnect).grid(row=3, column=1, sticky="w", padx=18, pady=8)
-        ttk.Label(card, text="设备搜索、能力、视口预览与连接测试可在“设备连接”页完成。", style="CardMuted.TLabel").grid(row=4, column=0, columnspan=2, sticky="w", padx=18, pady=(4, 10))
+        ttk.Label(card, text="游戏画面模式", style="Card.TLabel").grid(row=3, column=0, sticky="w", padx=18, pady=7)
+        self.display_mode_combo = ttk.Combobox(card, textvariable=self.vars["display_mode"], state="readonly", width=46)
+        self.display_mode_combo.configure(values=[label for label, _value in self.DISPLAY_MODE_CHOICES])
+        self.display_mode_combo.grid(row=3, column=1, sticky="w", padx=18, pady=7)
+        ttk.Checkbutton(card, text="断线后自动重连", variable=self.auto_reconnect).grid(row=4, column=1, sticky="w", padx=18, pady=8)
+        ttk.Label(
+            card,
+            text="横屏使用右侧常驻菜单布局（当前已标定）；竖屏使用标准竖屏布局，必须提供独立竖屏 UI 素材包，否则自动操作会安全暂停。",
+            style="CardMuted.TLabel",
+            wraplength=720,
+        ).grid(row=5, column=0, columnspan=2, sticky="w", padx=18, pady=(4, 10))
         actions = tk.Frame(card, bg=COLORS["surface"])
-        actions.grid(row=5, column=1, sticky="w", padx=18, pady=(0, 16))
+        actions.grid(row=6, column=1, sticky="w", padx=18, pady=(0, 16))
         ttk.Button(actions, text="保存游戏设置", style="Accent.TButton", command=lambda: self._save_settings("game")).pack(side="left")
         ttk.Button(actions, text="检测连接", command=self._test_game_connection).pack(side="left", padx=8)
         ttk.Button(actions, text="打开设备连接页", command=lambda: self.app.show_page("devices")).pack(side="left")
@@ -2029,6 +2058,7 @@ class SettingsPage(BasePage):
         self.vars["backend"].set(next((text for text, value in self.backend_map.items() if value == settings.startup_backend_id), ""))
         self.vars["interval"].set(str(settings.reconnect_interval_seconds))
         self.vars["wait"].set(str(settings.max_wait_seconds))
+        self.vars["display_mode"].set(display_mode_label(settings.display_mode))
         self.vars["shots"].set(str(settings.screenshot_retention_days))
         self.vars["logs"].set(str(settings.log_retention_days))
         self.vars["llm_model"].set(settings.llm_model)
@@ -2100,6 +2130,11 @@ class SettingsPage(BasePage):
                 settings.startup_backend_id = backend_id
                 settings.startup_device_id = profile.device_id if profile else ""
                 settings.auto_reconnect = bool(self.auto_reconnect.get())
+                if section == "game":
+                    mode_by_label = {label: value for label, value in self.DISPLAY_MODE_CHOICES}
+                    settings.display_mode = normalize_display_mode(
+                        mode_by_label.get(self.vars["display_mode"].get(), settings.display_mode)
+                    )
             self.service.save_settings(settings)
             new_key = self.vars["api_key_input"].get().strip()
             if section in {"ai", "game"} and new_key:
@@ -2133,6 +2168,7 @@ class SettingsPage(BasePage):
         self._test_llm_connection()
 
     def _test_game_connection(self) -> None:
+        self._save_settings("game", show_message=False)
         backend_id = self.backend_map.get(self.vars["backend"].get(), "")
         profile = self.profile_map.get(self.vars["device"].get()) if hasattr(self, "profile_map") else None
         if not backend_id or profile is None:
@@ -2142,7 +2178,12 @@ class SettingsPage(BasePage):
         if result.ok:
             if result.device is not None:
                 self._refresh_devices(selected_id=result.device.device_id)
-            messagebox.showinfo("连接成功", f"视口：{result.details.get('viewport')}\n格式：{result.details.get('capture_format')}", parent=self)
+            warning = ("\n提示：" + "\n".join(result.warnings)) if result.warnings else ""
+            messagebox.showinfo(
+                "连接成功",
+                f"视口：{result.details.get('viewport')}\n格式：{result.details.get('capture_format')}{warning}",
+                parent=self,
+            )
         else:
             messagebox.showerror("连接失败", "\n".join(result.errors), parent=self)
 
@@ -2154,6 +2195,7 @@ class SettingsPage(BasePage):
         lines = [
             f"应用版本：{VERSION} · Python {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
             f"数据目录：{self.service.paths.root}",
+            f"游戏画面模式：{display_mode_label(settings.display_mode)}",
             f"Windows 日文 OCR：{'可用' if WindowsOcrEngine().available() else '不可用'}",
             f"当前目录版本：{dashboard['catalog_version'] or '未导入'}",
             f"设备后端：{settings.startup_backend_id or '未配置'} / {settings.startup_device_id or '未选择设备'}",

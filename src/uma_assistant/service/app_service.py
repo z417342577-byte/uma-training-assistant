@@ -29,6 +29,7 @@ from uma_assistant.devices.base import DeviceBackendError, NormalizedPoint
 from uma_assistant.devices.click_actions import ClickExecutionResult, GameClickExecutor
 from uma_assistant.devices.registry import DeviceRegistry, build_default_registry
 from uma_assistant.domain.enums import BackendStatus, SelectionMode
+from uma_assistant.domain.layout import display_mode_label, normalize_display_mode, viewport_mode_mismatch
 from uma_assistant.domain.models import (
     AssistantSettings,
     DeviceDescriptor,
@@ -56,6 +57,7 @@ class PreflightResult:
     target: ExecutionTarget | None = None
     device: DeviceDescriptor | None = None
     details: dict[str, Any] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -253,17 +255,33 @@ class AppService:
             return self.stop_scan_control()
         return self.stop_task_control()
 
-    def ui_pack(self) -> UiPack | None:
+    def ui_pack(self, display_mode: str | None = None) -> UiPack | None:
+        mode = normalize_display_mode(display_mode if display_mode is not None else self.settings().display_mode)
         if not hasattr(self, "_ui_pack_cache"):
-            self._ui_pack_cache = None
-            candidates = sorted(self.paths.shared_assets_dir.glob("uma-ui-*"), key=lambda item: item.name, reverse=True)
-            for candidate in candidates:
-                try:
-                    self._ui_pack_cache = load_ui_pack(candidate)
-                    break
-                except UiPackError:
-                    continue
-        return self._ui_pack_cache
+            self._ui_pack_cache: dict[str, UiPack | None] = {}
+        if mode in self._ui_pack_cache:
+            return self._ui_pack_cache[mode]
+        selected: UiPack | None = None
+        candidates = sorted(self.paths.shared_assets_dir.glob("uma-ui-*"), key=lambda item: item.name, reverse=True)
+        for candidate in candidates:
+            try:
+                pack = load_ui_pack(candidate)
+            except UiPackError:
+                continue
+            if pack.display_mode == mode and pack.calibrated:
+                selected = pack
+                break
+        self._ui_pack_cache[mode] = selected
+        return selected
+
+    def require_calibrated_ui_pack(self, display_mode: str | None = None) -> UiPack:
+        mode = normalize_display_mode(display_mode if display_mode is not None else self.settings().display_mode)
+        pack = self.ui_pack(mode)
+        if pack is None:
+            raise ValueError(
+                f"未找到已标定的{display_mode_label(mode)} UI 素材包；请先按该模式截图并构建素材包，或切换回已标定模式"
+            )
+        return pack
 
     def visual_fingerprint_index(self):
         from uma_assistant.recognition.image_analysis import VisualFingerprintIndex
@@ -390,6 +408,11 @@ class AppService:
             if settings.startup_device_id and backend.descriptor.backend_status is not BackendStatus.AVAILABLE:
                 raise ValueError("预留或停用的后端不能保存为启动设备")
         self.settings_repo.save(settings)
+        if settings.startup_device_id:
+            profile = self.device_profiles.get(settings.startup_device_id)
+            if profile is not None:
+                profile.orientation = normalize_display_mode(settings.display_mode)
+                self.device_profiles.save(profile)
         self.event_log.write("settings.saved", "已保存助手设置", backend_id=settings.startup_backend_id)
 
     def list_backends(self) -> list[dict[str, Any]]:
@@ -427,6 +450,7 @@ class AppService:
             display_name=device.display_name,
             instance_reference=device.serial_reference,
             resolution=device.resolution,
+            orientation=normalize_display_mode(self.settings().display_mode),
             metadata=dict(device.details),
         )
         self.device_profiles.save(profile)
@@ -440,6 +464,7 @@ class AppService:
             display_name=device.display_name,
             instance_reference=device.serial_reference,
             resolution=device.resolution,
+            orientation=normalize_display_mode(self.settings().display_mode),
             metadata=dict(device.details),
         )
         self.device_profiles.save(profile)
@@ -479,6 +504,9 @@ class AppService:
             self._sync_connected_device(backend_id, device_id, device)
             geometry = backend.get_viewport_geometry()
             capture = backend.capture_game_viewport()
+            settings_mode = normalize_display_mode(self.settings().display_mode)
+            actual_mode = viewport_mode_mismatch(settings_mode, geometry.width, geometry.height)
+            warnings = [actual_mode] if actual_mode else []
             if capture.width <= 0 or capture.height <= 0 or len(capture.data) < capture.stride * capture.height:
                 errors.append("截图像素数据不完整")
             if not backend.health_check():
@@ -488,9 +516,11 @@ class AppService:
                 "offset": [geometry.offset_x, geometry.offset_y],
                 "dpi_scale": geometry.dpi_scale,
                 "capture_format": capture.pixel_format,
+                "expected_display_mode": settings_mode,
+                "actual_display_mode": "portrait" if geometry.height > geometry.width else "landscape",
             }
             self.event_log.write("device.health", "设备连接测试完成", ok=not errors, backend_id=backend_id, device_id=device.device_id)
-            return PreflightResult(not errors, errors, device=device, details=details)
+            return PreflightResult(not errors, errors, device=device, details=details, warnings=warnings)
         except (DeviceBackendError, OSError, RuntimeError, ValueError) as exc:
             errors.append(str(exc))
             self.event_log.write("device.health_failed", "设备连接测试失败", backend_id=backend_id, device_id=device_id, error=str(exc))
@@ -503,6 +533,9 @@ class AppService:
             settings = self.settings()
             target.backend_id = settings.startup_backend_id
             target.device_id = settings.startup_device_id
+            target.display_mode = normalize_display_mode(settings.display_mode)
+        else:
+            target.display_mode = normalize_display_mode(target.display_mode or self.settings().display_mode)
         if not target.backend_id:
             errors.append("未选择育成平台")
             return target, errors
@@ -560,7 +593,16 @@ class AppService:
             try:
                 device = backend.connect(target.device_id)
                 geometry = backend.get_viewport_geometry()
-                details = {"viewport": f"{geometry.width}x{geometry.height}", "dpi_scale": geometry.dpi_scale}
+                details = {
+                    "viewport": f"{geometry.width}x{geometry.height}",
+                    "dpi_scale": geometry.dpi_scale,
+                    "display_mode": target.display_mode,
+                }
+                mismatch = viewport_mode_mismatch(target.display_mode, geometry.width, geometry.height)
+                if mismatch:
+                    errors.append(mismatch)
+                if target.display_mode == "portrait" and self.ui_pack("portrait") is None:
+                    errors.append("未找到已标定的竖屏 UI 素材包，竖屏任务暂不能启动")
             except (DeviceBackendError, OSError, RuntimeError, ValueError) as exc:
                 errors.append(str(exc))
         result = PreflightResult(not errors, errors, target=target, device=device, details=details)
@@ -751,7 +793,23 @@ class AppService:
     def open_profile_and_read(self):
         from uma_assistant.workflows.account_identification import AccountIdentificationWorkflow
 
+        settings = self.settings()
+        display_mode = normalize_display_mode(settings.display_mode)
         backend, _device = self.connect_startup_backend()
+        geometry = backend.get_viewport_geometry()
+        mismatch = viewport_mode_mismatch(display_mode, geometry.width, geometry.height)
+        if mismatch:
+            raise ValueError(mismatch)
+        pack = self.ui_pack(display_mode)
+        if display_mode == "portrait" and pack is None:
+            raise ValueError("竖屏模式缺少已标定的竖屏 UI 素材包，已取消资料页自动点击")
+        fallback = (0.79, 0.145)
+        if pack is not None and ("home.profile_button" in pack.points or display_mode != "portrait"):
+            profile_point = NormalizedPoint(*pack.point("home.profile_button", fallback))
+        elif display_mode == "portrait":
+            raise ValueError("竖屏 UI 素材包缺少点位：home.profile_button")
+        else:
+            profile_point = NormalizedPoint(*fallback)
         task = self.active_task()
         executor = GameClickExecutor(
             backend,
@@ -760,7 +818,11 @@ class AppService:
             task_id=task.task_id if task else "",
             settle_seconds=0.25,
         )
-        workflow = AccountIdentificationWorkflow(self.account_profile_reader(), click_executor=executor)
+        workflow = AccountIdentificationWorkflow(
+            self.account_profile_reader(),
+            click_executor=executor,
+            profile_button=profile_point,
+        )
         try:
             return workflow.read_current_or_open_profile(backend, self.paths.screenshots_dir)
         finally:
@@ -892,6 +954,14 @@ class AppService:
             if not settings.llm_base_url or not settings.llm_model:
                 raise InventoryScanError("请先配置视觉模型地址和模型名称")
             backend, _device = self.connect_startup_backend()
+            display_mode = normalize_display_mode(settings.display_mode)
+            geometry = backend.get_viewport_geometry()
+            mismatch = viewport_mode_mismatch(display_mode, geometry.width, geometry.height)
+            if mismatch:
+                raise InventoryScanError(mismatch)
+            pack = self.ui_pack(display_mode)
+            if display_mode == "portrait" and pack is None:
+                raise InventoryScanError("竖屏模式缺少已标定的竖屏 UI 素材包，已取消扫描")
             client = self.create_llm_client(purpose=f"library_scan_{scan_type}")
             effective_max_screens = 600 if scan_type == "support_cards" else max_screens
             active_task = self.active_task()
@@ -909,7 +979,7 @@ class AppService:
                 settle_seconds=settings.scan_wait_seconds,
                 model_name=settings.llm_model,
                 ocr_engine=WindowsOcrEngine(),
-                ui_pack=self.ui_pack(),
+                ui_pack=pack,
                 click_executor=executor,
                 parse_attempts=settings.scan_parse_attempts,
                 page_retries=settings.scan_page_retries,
@@ -917,8 +987,15 @@ class AppService:
                 event_log=self.event_log,
                 control=control,
                 fingerprint_index=self.visual_fingerprint_index(),
+                display_mode=display_mode,
             )
-            self.event_log.write("inventory_scan.started", "库存只读扫描开始", scan_type=scan_type, account_id=account_id)
+            self.event_log.write(
+                "inventory_scan.started",
+                "库存只读扫描开始",
+                scan_type=scan_type,
+                account_id=account_id,
+                display_mode=display_mode,
+            )
             result = scanner.scan(scan_type, account_id, backend, self.paths.screenshots_dir)
             self.event_log.write(
                 "inventory_scan.completed",
@@ -958,6 +1035,14 @@ class AppService:
             if not settings.llm_base_url or not settings.llm_model:
                 raise InventoryScanError("请先配置视觉模型地址和模型名称")
             backend, _device = self.connect_startup_backend()
+            display_mode = normalize_display_mode(settings.display_mode)
+            geometry = backend.get_viewport_geometry()
+            mismatch = viewport_mode_mismatch(display_mode, geometry.width, geometry.height)
+            if mismatch:
+                raise InventoryScanError(mismatch)
+            pack = self.ui_pack(display_mode)
+            if display_mode == "portrait" and pack is None:
+                raise InventoryScanError("竖屏模式缺少已标定的竖屏 UI 素材包，已取消扫描")
             task = self.active_task()
             executor = GameClickExecutor(
                 backend,
@@ -973,7 +1058,8 @@ class AppService:
                 executor,
                 ocr_engine,
                 self.paths.screenshots_dir,
-                ui_pack=self.ui_pack(),
+                ui_pack=pack,
+                display_mode=display_mode,
                 event_log=self.event_log,
                 settle_seconds=min(max(0.3, settings.scan_wait_seconds * 0.75), 3.0),
                 max_unknown_probes=settings.scan_navigation_probes,
@@ -984,6 +1070,7 @@ class AppService:
                 "inventory_scan.automatic_started",
                 "开始自动扫描支援卡：先确认账号，再导航到支援卡一览",
                 task_id=task.task_id if task else "",
+                display_mode=display_mode,
             )
             try:
                 profile_page = navigator.goto_profile()
@@ -1040,7 +1127,7 @@ class AppService:
                 settle_seconds=settings.scan_wait_seconds,
                 model_name=settings.llm_model,
                 ocr_engine=ocr_engine,
-                ui_pack=self.ui_pack(),
+                ui_pack=pack,
                 click_executor=executor,
                 parse_attempts=settings.scan_parse_attempts,
                 page_retries=settings.scan_page_retries,
@@ -1048,6 +1135,7 @@ class AppService:
                 event_log=self.event_log,
                 control=control,
                 fingerprint_index=self.visual_fingerprint_index(),
+                display_mode=display_mode,
             )
             result = scanner.scan("support_cards", account_id, backend, self.paths.screenshots_dir)
             self.event_log.write(
@@ -1059,6 +1147,7 @@ class AppService:
                 records=len(result.records),
                 stopped_reason=result.stopped_reason,
                 warnings=result.warnings[:10],
+                display_mode=display_mode,
             )
             self._finish_scan_control(control, "completed", "支援卡扫描完成")
             return result
@@ -1189,6 +1278,8 @@ class AppService:
         report = replay_support_detail_recognition(
             directory,
             self.create_llm_client(purpose="offline_support_detail_replay"),
+            ui_pack=self.ui_pack(),
+            display_mode=settings.display_mode,
             output_path=output,
             parse_attempts=settings.scan_parse_attempts,
         )

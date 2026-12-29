@@ -34,6 +34,11 @@ class DeviceKind(str, Enum):
     REMOTE_DISPLAY = "remote_display"
 
 
+class GameDisplayMode(str, Enum):
+    LANDSCAPE = "landscape"
+    PORTRAIT = "portrait"
+
+
 class StaminaTriggerMode(str, Enum):
     EXPLICIT_SHORTAGE = "explicit_shortage"
     THRESHOLD = "threshold"

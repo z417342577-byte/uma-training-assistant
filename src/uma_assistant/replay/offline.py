@@ -116,6 +116,8 @@ def replay_support_detail_recognition(
     llm_client,
     *,
     ocr_engine=None,
+    ui_pack=None,
+    display_mode: str = "landscape",
     output_path: str | Path | None = None,
     parse_attempts: int = 3,
     max_frames: int = 300,
@@ -123,7 +125,14 @@ def replay_support_detail_recognition(
 ) -> dict[str, Any]:
     root = Path(directory)
     ocr = ocr_engine or WindowsOcrEngine()
-    scanner = VisionInventoryScanner(llm_client, ocr_engine=ocr, parse_attempts=max(1, int(parse_attempts)))
+    scanner = VisionInventoryScanner(
+        llm_client,
+        ocr_engine=ocr,
+        ui_pack=ui_pack,
+        display_mode=display_mode,
+        parse_attempts=max(1, int(parse_attempts)),
+    )
+    detail_crop = scanner._box("support_detail.crop", SUPPORT_DETAIL_CROP)
     system_prompt, user_prompt = scanner._support_detail_prompt()
     records: list[dict[str, Any]] = []
     warnings: list[str] = []
@@ -138,7 +147,7 @@ def replay_support_detail_recognition(
                 crop_path = crop_sibling
             elif frame.suffix.lower() == ".png":
                 try:
-                    crop_path = crop_rgb_png(frame, temp_dir / f"{index + 1:04d}-crop.png", SUPPORT_DETAIL_CROP)
+                    crop_path = crop_rgb_png(frame, temp_dir / f"{index + 1:04d}-crop.png", detail_crop)
                 except Exception:
                     crop_path = frame
             ocr_hint, ocr_text = scanner._detail_ocr_context(frame)
