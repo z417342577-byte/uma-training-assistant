@@ -53,8 +53,12 @@ class SteamBackend(DeviceBackend):
 
     @classmethod
     def _matches(cls, window: win32.WindowInfo) -> bool:
+        if not window.visible:
+            return False
         title = window.title.casefold()
         path = window.process_path.casefold()
+        if title in {"default ime", "msctfime ui"}:
+            return False
         title_match = any(hint.casefold() in title for hint in cls.TITLE_HINTS)
         process_match = any(hint.casefold() in path for hint in cls.PROCESS_HINTS)
         return title_match or process_match
@@ -66,9 +70,11 @@ class SteamBackend(DeviceBackend):
                 continue
             try:
                 width, height = win32.client_rect(window.hwnd)
+                if width <= 0 or height <= 0:
+                    continue
                 resolution = f"{width}x{height}"
             except OSError:
-                resolution = ""
+                continue
             device_id = f"steam:{window.pid}:{window.hwnd}"
             title = window.title or window.process_path.rsplit("\\", 1)[-1] or "Umamusume"
             devices.append(
@@ -86,10 +92,21 @@ class SteamBackend(DeviceBackend):
         return devices
 
     def connect(self, device_id: str) -> DeviceDescriptor:
-        matches = [device for device in self.list_devices() if device.device_id == device_id]
-        if not matches:
+        devices = self.list_devices()
+        if not devices:
             raise DeviceNotConnectedError(f"未找到 Steam 游戏窗口：{device_id}")
-        device = matches[0]
+        match = next((device for device in devices if device.device_id == device_id), None)
+        if match is None and device_id.startswith("steam:"):
+            if len(devices) == 1:
+                match = devices[0]
+            else:
+                parts = device_id.split(":")
+                old_pid = parts[1] if len(parts) > 1 else ""
+                same_pid = [device for device in devices if device.serial_reference == old_pid]
+                match = same_pid[0] if len(same_pid) == 1 else None
+        if match is None:
+            raise DeviceNotConnectedError(f"未找到 Steam 游戏窗口：{device_id}")
+        device = match
         hwnd = int(device.details["hwnd"])
         if not win32.is_window(hwnd):
             raise DeviceNotConnectedError("游戏窗口已经关闭")

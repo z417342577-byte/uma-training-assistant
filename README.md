@@ -165,6 +165,8 @@ $env:PYTHONPATH = "$PWD\src"
 
 Steam 自动点击默认复刻初星助手的窗口消息方案：程序读取当前静止鼠标位置，通过 `SetWindowPos` 把目标客户区像素对齐到鼠标下，再用 `PostMessageW` 发送 `WM_LBUTTONDOWN/UP`，因此不调用 `SetCursorPos`、不移动用户鼠标。账号识别和库存扫描结束后会自动把游戏窗口恢复到任务前位置；每次点击保存前后 PNG、客户区像素、窗口状态和执行结果。若实机证明某版本游戏不接受后台鼠标消息，可设置环境变量 `UMA_CLICK_MODE=physical_cursor`，改用真实光标点击回退；游戏以管理员运行时助手也需要同等权限。
 
+Steam 设备列表只保留可见且有有效客户区的游戏主窗口，不显示 `Default IME`、`MSCTFIME UI` 等隐藏辅助窗口。游戏重启导致 PID、窗口句柄变化后，如果本机只有一个赛马娘主窗口，程序会自动重连并把保存的旧设备 ID 更新为当前主窗口。
+
 本机 UI 识别素材包位于 `data\shared\assets-pack\uma-ui-<版本>`，由 `scripts/build_uma_ui_pack.py` 从实机参考截图裁剪生成，包含 `manifest.json`、`templates.json`、`layout.json` 和模板 PNG。当前只收录本助手流程实际需要的账号资料、育成编成入口、三类库存列表、支援卡详情、显示筛选／排序及体力道具界面；持有物仅保留育成训练消耗的 TP 恢复道具 `タフネス30`，不收录用于比赛的 RP 恢复道具或其他无关道具。程序通过 `UiPack` 读取素材包，并优先使用其中的导航点位；游戏衍生截图仍留在被 Git 忽略的 `data` 目录，不进入 GitHub 源码库。
 
 当前版本已增加 Windows DPAPI 本机凭据存储：在设置页输入的 API Key 使用当前 Windows 用户的 DPAPI 加密，保存在 `data\secrets`，界面和日志只显示是否已保存；环境变量仍作为备用来源。

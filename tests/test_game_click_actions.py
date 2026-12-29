@@ -10,6 +10,9 @@ from unittest.mock import patch
 from uma_assistant.devices.base import NormalizedPoint, ViewportGeometry
 from uma_assistant.devices.click_actions import ClickActionError, GameClickExecutor
 from uma_assistant.devices.steam import SteamBackend
+from uma_assistant.devices import win32
+from uma_assistant.domain.enums import DeviceKind
+from uma_assistant.domain.models import DeviceDescriptor
 from uma_assistant.runtime.event_log import EventLog
 
 
@@ -121,6 +124,37 @@ class GameClickExecutorTests(unittest.TestCase):
         self.assertEqual(messages[0][1:], (0x0006, 1, 0))
         self.assertEqual(messages[1][1], 0x0201)
         self.assertEqual(messages[2][1], 0x0202)
+
+    def test_steam_device_list_ignores_hidden_helper_windows(self) -> None:
+        game = win32.WindowInfo(100, 10, "UmamusumePrettyDerby_Jpn", r"C:\Games\Uma\UmamusumePrettyDerby_Jpn.exe", True, False)
+        ime = win32.WindowInfo(101, 10, "Default IME", r"C:\Games\Uma\UmamusumePrettyDerby_Jpn.exe", False, False)
+        with (
+            patch("uma_assistant.devices.steam.win32.enumerate_windows", return_value=[ime, game]),
+            patch("uma_assistant.devices.steam.win32.client_rect", side_effect=lambda hwnd: (1881, 1058) if hwnd == 100 else (0, 0)),
+        ):
+            devices = SteamBackend().list_devices()
+        self.assertEqual(len(devices), 1)
+        self.assertEqual(devices[0].device_id, "steam:10:100")
+        self.assertEqual(devices[0].resolution, "1881x1058")
+
+    def test_stale_steam_device_id_reconnects_to_current_visible_window(self) -> None:
+        current = DeviceDescriptor(
+            device_id="steam:41624:11929768",
+            backend_id="steam_pc",
+            display_name="UmamusumePrettyDerby_Jpn",
+            kind=DeviceKind.WINDOWS_WINDOW,
+            serial_reference="41624",
+            resolution="1881x1058",
+            details={"hwnd": 11929768, "pid": 41624},
+        )
+        backend = SteamBackend()
+        with (
+            patch.object(backend, "list_devices", return_value=[current]),
+            patch("uma_assistant.devices.steam.win32.is_window", return_value=True),
+        ):
+            connected = backend.connect("steam:51268:2296824")
+        self.assertEqual(connected.device_id, current.device_id)
+        self.assertEqual(backend._hwnd, 11929768)
 
 
 if __name__ == "__main__":

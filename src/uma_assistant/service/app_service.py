@@ -192,6 +192,41 @@ class AppService:
         self.event_log.write("device.selected", "已选择启动设备", backend_id=backend_id, device_id=device.device_id)
         return settings
 
+    def _sync_connected_device(self, backend_id: str, requested_id: str, device: DeviceDescriptor) -> None:
+        profile = DeviceProfile(
+            device_id=device.device_id,
+            backend_id=backend_id,
+            display_name=device.display_name,
+            instance_reference=device.serial_reference,
+            resolution=device.resolution,
+            metadata=dict(device.details),
+        )
+        self.device_profiles.save(profile)
+        if device.device_id == requested_id:
+            return
+        settings = self.settings()
+        if settings.startup_backend_id == backend_id and settings.startup_device_id == requested_id:
+            settings.startup_device_id = device.device_id
+            self.save_settings(settings)
+        self.event_log.write(
+            "device.rediscovered",
+            "游戏窗口已重启，自动改用当前主窗口",
+            backend_id=backend_id,
+            previous_device_id=requested_id,
+            device_id=device.device_id,
+            hwnd=device.details.get("hwnd"),
+            pid=device.details.get("pid"),
+        )
+
+    def connect_startup_backend(self):
+        settings = self.settings()
+        if not settings.startup_backend_id or not settings.startup_device_id:
+            raise ValueError("请先在设备连接页选择启动平台和设备")
+        backend = self.registry.get(settings.startup_backend_id)
+        device = backend.connect(settings.startup_device_id)
+        self._sync_connected_device(settings.startup_backend_id, settings.startup_device_id, device)
+        return backend, device
+
     def test_device(self, backend_id: str, device_id: str) -> PreflightResult:
         backend = self.registry.get(backend_id)
         errors: list[str] = []
@@ -200,6 +235,7 @@ class AppService:
             return PreflightResult(False, errors)
         try:
             device = backend.connect(device_id)
+            self._sync_connected_device(backend_id, device_id, device)
             geometry = backend.get_viewport_geometry()
             capture = backend.capture_game_viewport()
             if capture.width <= 0 or capture.height <= 0 or len(capture.data) < capture.stride * capture.height:
@@ -212,7 +248,7 @@ class AppService:
                 "dpi_scale": geometry.dpi_scale,
                 "capture_format": capture.pixel_format,
             }
-            self.event_log.write("device.health", "设备连接测试完成", ok=not errors, backend_id=backend_id, device_id=device_id)
+            self.event_log.write("device.health", "设备连接测试完成", ok=not errors, backend_id=backend_id, device_id=device.device_id)
             return PreflightResult(not errors, errors, device=device, details=details)
         except (DeviceBackendError, OSError, RuntimeError, ValueError) as exc:
             errors.append(str(exc))
@@ -245,15 +281,17 @@ class AppService:
             target.device_profile_id = target.device_id
             target.viewport_profile_id = profile.viewport_profile_id if profile else "default"
             return target, errors
+        if descriptor.backend_status is BackendStatus.AVAILABLE:
+            try:
+                device = backend.connect(target.device_id)
+                self._sync_connected_device(target.backend_id, target.device_id, device)
+                target.device_id = device.device_id
+                target.device_display_name_snapshot = device.display_name
+            except (DeviceBackendError, OSError, RuntimeError, ValueError) as exc:
+                errors.append(str(exc))
         profile = self.device_profiles.get(target.device_id)
         target.device_profile_id = target.device_id
         target.viewport_profile_id = profile.viewport_profile_id if profile else "default"
-        devices = {device.device_id: device for device in backend.list_devices()}
-        device = devices.get(target.device_id)
-        if device is not None:
-            target.device_display_name_snapshot = device.display_name
-        elif descriptor.backend_status is BackendStatus.AVAILABLE:
-            errors.append("任务绑定的设备当前不可用")
         return target, errors
 
     def preflight(self, task: MultiRoundTask) -> PreflightResult:
@@ -462,11 +500,7 @@ class AppService:
     def open_profile_and_read(self):
         from uma_assistant.workflows.account_identification import AccountIdentificationWorkflow
 
-        settings = self.settings()
-        if not settings.startup_backend_id or not settings.startup_device_id:
-            raise ValueError("请先在设备连接页选择启动设备")
-        backend = self.registry.get(settings.startup_backend_id)
-        backend.connect(settings.startup_device_id)
+        backend, _device = self.connect_startup_backend()
         task = self.active_task()
         executor = GameClickExecutor(
             backend,
@@ -601,10 +635,7 @@ class AppService:
             raise InventoryScanError("库存扫描需要先在“助手设置 → AI 模型”中启用“资料库与库存扫描”")
         if not settings.llm_base_url or not settings.llm_model:
             raise InventoryScanError("请先配置视觉模型地址和模型名称")
-        if not settings.startup_backend_id or not settings.startup_device_id:
-            raise InventoryScanError("请先选择启动平台和设备")
-        backend = self.registry.get(settings.startup_backend_id)
-        backend.connect(settings.startup_device_id)
+        backend, _device = self.connect_startup_backend()
         client = self.create_llm_client(purpose=f"library_scan_{scan_type}")
         effective_max_screens = 600 if scan_type == "support_cards" else max_screens
         active_task = self.active_task()

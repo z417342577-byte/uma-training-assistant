@@ -1383,13 +1383,8 @@ class RuntimePage(BasePage):
         self.recent_text.configure(state="disabled")
 
     def _refresh_screen(self) -> None:
-        settings = self.service.settings()
-        if not settings.startup_backend_id or not settings.startup_device_id:
-            messagebox.showinfo("没有设备", "请先在设备连接页选择启动设备。", parent=self)
-            return
         try:
-            backend = self.service.registry.get(settings.startup_backend_id)
-            backend.connect(settings.startup_device_id)
+            backend, _device = self.service.connect_startup_backend()
             captured = backend.capture_game_viewport()
             path = self.service.paths.screenshots_dir / "runtime-latest.png"
             save_bgra_png(path, captured)
@@ -1947,6 +1942,8 @@ class SettingsPage(BasePage):
             return
         result = self.service.test_device(backend_id, profile.device_id)
         if result.ok:
+            if result.device is not None:
+                self._refresh_devices(selected_id=result.device.device_id)
             messagebox.showinfo("连接成功", f"视口：{result.details.get('viewport')}\n格式：{result.details.get('capture_format')}", parent=self)
         else:
             messagebox.showerror("连接失败", "\n".join(result.errors), parent=self)
