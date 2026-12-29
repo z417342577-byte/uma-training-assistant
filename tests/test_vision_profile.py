@@ -7,7 +7,7 @@ import shutil
 from pathlib import Path
 from unittest.mock import patch
 
-from uma_assistant.recognition.llm import VisionLlmClient
+from uma_assistant.recognition.llm import VisionLlmClient, extract_json_object
 from uma_assistant.recognition.profile import ProfileOcrReader, ProfileReadResult, VisionProfileInterpreter
 from uma_assistant.recognition.windows_ocr import OcrLine, OcrResult, OcrWord
 
@@ -49,6 +49,65 @@ class FakeLlmClient:
 
 
 class VisionProfileTests(unittest.TestCase):
+    def test_json_extractor_handles_fences_and_trailing_text(self) -> None:
+        text = 'prefix\n```json\n{"page_type":"support_card_detail","support_card":{"display_name":"[卡] チーム"}}\n```\ntrailing'
+        value = extract_json_object(text)
+        self.assertEqual(value["support_card"]["display_name"], "[卡] チーム")
+        self.assertIsNone(extract_json_object("模型只返回了说明文字"))
+
+    def test_llm_client_requests_json_mode_and_retries_non_json_reply(self) -> None:
+        root = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        root.mkdir(parents=True)
+        image = root / "screen.png"
+        image.write_bytes(b"fake-png")
+        requests = []
+        replies = [
+            {"choices": [{"message": {"content": "这一帧看不清"}}], "usage": {"prompt_tokens": 100, "completion_tokens": 10}},
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": '```json\n{"page_type":"support_card_detail","support_card":{"display_name":"[卡] チーム"}}\n```'
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 110, "completion_tokens": 20},
+            },
+        ]
+        callbacks = []
+
+        class Response:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return json.dumps(self.payload).encode("utf-8")
+
+        def fake_urlopen(request, timeout):
+            requests.append(json.loads(request.data.decode("utf-8")))
+            return Response(replies.pop(0))
+
+        try:
+            client = VisionLlmClient(
+                base_url="https://llm.example.invalid/v1",
+                model="vision-test",
+                api_key="test-key",
+                usage_callback=callbacks.append,
+            )
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen), patch("uma_assistant.recognition.llm.time.sleep"):
+                result = client.complete_json(image, system_prompt="x", user_prompt="y", attempts=2)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+        self.assertEqual(result["support_card"]["display_name"], "[卡] チーム")
+        self.assertEqual(requests[0]["response_format"], {"type": "json_object"})
+        self.assertEqual([item["success"] for item in callbacks], [False, True])
+
     def test_local_ocr_combines_id_and_cropped_nickname(self) -> None:
         reader = ProfileOcrReader(FakeOcrEngine("テストトレーナー"))
         result = reader.read("profile.bmp")

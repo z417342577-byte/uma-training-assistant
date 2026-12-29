@@ -1,0 +1,185 @@
+from __future__ import annotations
+
+import time
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from uma_assistant.devices.base import NormalizedPoint
+from uma_assistant.recognition.uma_pages import classify_ocr_lines, compact_ocr_text
+from uma_assistant.runtime.screenshots import save_bgra_png
+
+
+class NavigationError(RuntimeError):
+    pass
+
+
+@dataclass(slots=True)
+class ObservedPage:
+    page: str
+    text: str
+    image_path: str
+
+
+@dataclass(frozen=True, slots=True)
+class NavigationClick:
+    action_id: str
+    label: str
+    point_name: str
+    fallback: tuple[float, float]
+
+
+HOME_PROFILE_BUTTON = (0.79, 0.145)
+HOME_MENU_BUTTON = (0.955, 0.90)
+HOME_BOTTOM_BUTTON = (0.287, 0.955)
+HOME_FORMATION_ENTRY = (0.17, 0.955)
+TRAINING_SUPPORT_BUTTON = (0.38, 0.61)
+SUPPORT_MENU_LIST_BUTTON = (0.235, 0.772)
+LIST_BACK_BUTTON = (0.12, 0.85)
+SUPPORT_DETAIL_CLOSE_BUTTON = (0.276, 0.923)
+
+
+class GamePageNavigator:
+    def __init__(
+        self,
+        backend,
+        click_executor,
+        ocr_engine,
+        screenshots_dir: str | Path,
+        *,
+        ui_pack=None,
+        settle_seconds: float = 0.9,
+        observe_interval_seconds: float = 0.45,
+        max_unknown_probes: int = 6,
+        max_action_attempts: int = 3,
+        max_steps: int = 30,
+        observer: Callable[[], ObservedPage] | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.backend = backend
+        self.click_executor = click_executor
+        self.ocr_engine = ocr_engine
+        self.screenshots_dir = Path(screenshots_dir)
+        self.ui_pack = ui_pack
+        self.settle_seconds = max(0.0, float(settle_seconds))
+        self.observe_interval_seconds = max(0.0, float(observe_interval_seconds))
+        self.max_unknown_probes = max(1, int(max_unknown_probes))
+        self.max_action_attempts = max(1, int(max_action_attempts))
+        self.max_steps = max(1, int(max_steps))
+        self.observer = observer
+        self.sleep = sleep
+        self._capture_index = 0
+
+    def observe(self) -> ObservedPage:
+        if self.observer is not None:
+            return self.observer()
+        self._capture_index += 1
+        captured = self.backend.capture_game_viewport()
+        path = save_bgra_png(self.screenshots_dir / f"navigation-{self._capture_index:03d}.png", captured)
+        try:
+            result = self.ocr_engine.recognize(path, language="ja")
+            lines = [line.text for line in result.lines]
+        except Exception:
+            return ObservedPage("unknown", "", str(path))
+        return ObservedPage(classify_ocr_lines(lines), compact_ocr_text(lines), str(path))
+
+    def _point(self, action: NavigationClick) -> NormalizedPoint:
+        if self.ui_pack is not None:
+            x, y = self.ui_pack.point(action.point_name, action.fallback)
+            return NormalizedPoint(x, y)
+        return NormalizedPoint(*action.fallback)
+
+    def _click(self, action: NavigationClick, current_page: str) -> None:
+        self.click_executor.click(
+            self._point(action),
+            action_id=action.action_id,
+            label=action.label,
+            expected_page=current_page,
+        )
+        if self.settle_seconds > 0:
+            self.sleep(self.settle_seconds)
+
+    def _run(self, target_page: str, planner: Callable[[str], NavigationClick | None]) -> ObservedPage:
+        attempts: dict[tuple[str, str], int] = defaultdict(int)
+        unknown_probes = 0
+        last_page = "unknown"
+        for _step in range(self.max_steps):
+            observed = self.observe()
+            last_page = observed.page
+            if observed.page == target_page:
+                return observed
+            if observed.page == "unknown":
+                unknown_probes += 1
+                if unknown_probes >= self.max_unknown_probes:
+                    raise NavigationError(
+                        f"连续 {self.max_unknown_probes} 次无法识别当前游戏页面；最后截图：{observed.image_path}"
+                    )
+                self.sleep(self.observe_interval_seconds)
+                continue
+            unknown_probes = 0
+            action = planner(observed.page)
+            if action is None:
+                raise NavigationError(f"当前页面 {observed.page} 没有可用的安全导航步骤")
+            key = (observed.page, action.action_id)
+            attempts[key] += 1
+            if attempts[key] > self.max_action_attempts:
+                raise NavigationError(
+                    f"页面 {observed.page} 执行“{action.label}”{attempts[key] - 1} 次后仍未到达目标页 {target_page}"
+                )
+            self._click(action, observed.page)
+        raise NavigationError(f"导航超过 {self.max_steps} 步仍未到达目标页 {target_page}，最后页面：{last_page}")
+
+    @staticmethod
+    def _profile_plan(page: str) -> NavigationClick | None:
+        return {
+            "home": NavigationClick("navigation.home.open_menu", "打开首页右侧菜单", "home.menu_button", HOME_MENU_BUTTON),
+            "home_menu": NavigationClick("navigation.menu.open_profile", "打开个人资料页", "home.profile_button", HOME_PROFILE_BUTTON),
+            "support_card_detail": NavigationClick(
+                "navigation.detail.close", "关闭支援卡详情页", "support_detail.close", SUPPORT_DETAIL_CLOSE_BUTTON
+            ),
+            "support_card_list": NavigationClick(
+                "navigation.support_list.back", "从支援卡列表返回上级", "support_list.back", LIST_BACK_BUTTON
+            ),
+            "support_menu": NavigationClick(
+                "navigation.support_menu.home", "返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+            "training_menu": NavigationClick(
+                "navigation.training_menu.home", "返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+        }.get(page)
+
+    @staticmethod
+    def _support_list_plan(page: str) -> NavigationClick | None:
+        return {
+            "profile": NavigationClick(
+                "navigation.profile.home", "确认账号后返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+            "home_menu": NavigationClick(
+                "navigation.home_menu.open_formation", "从首页进入强化编成", "home.formation_entry", HOME_FORMATION_ENTRY
+            ),
+            "home": NavigationClick(
+                "navigation.home.open_formation", "打开强化编成", "home.formation_entry", HOME_FORMATION_ENTRY
+            ),
+            "training_menu": NavigationClick(
+                "navigation.training.open_support",
+                "打开支援卡菜单",
+                "training.support_button",
+                TRAINING_SUPPORT_BUTTON,
+            ),
+            "support_menu": NavigationClick(
+                "navigation.support.open_list",
+                "打开支援卡一览",
+                "support_menu.list_button",
+                SUPPORT_MENU_LIST_BUTTON,
+            ),
+            "support_card_detail": NavigationClick(
+                "navigation.detail.close", "关闭支援卡详情页", "support_detail.close", SUPPORT_DETAIL_CLOSE_BUTTON
+            ),
+        }.get(page)
+
+    def goto_profile(self) -> ObservedPage:
+        return self._run("profile", self._profile_plan)
+
+    def goto_support_list(self) -> ObservedPage:
+        return self._run("support_card_list", self._support_list_plan)

@@ -3,8 +3,10 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable
 import urllib.error
 import urllib.request
@@ -16,6 +18,27 @@ from uma_assistant.runtime.resources import bundled_image_convert_script
 
 class LlmError(RuntimeError):
     pass
+
+
+def extract_json_object(text: str) -> dict[str, Any] | None:
+    """Extract the first valid JSON object from plain or fenced model output."""
+    candidates: list[str] = []
+    fence = re.search(r"`{3}(?:json)?\s*(.*?)`{3}", text, re.IGNORECASE | re.DOTALL)
+    if fence:
+        candidates.append(fence.group(1))
+    candidates.append(text)
+    decoder = json.JSONDecoder()
+    for candidate in candidates:
+        for index, char in enumerate(candidate):
+            if char != "{":
+                continue
+            try:
+                value, _end = decoder.raw_decode(candidate, index)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(value, dict):
+                return value
+    return None
 
 
 def _image_data_url(image_path: str | Path) -> str:
@@ -122,59 +145,112 @@ class VisionLlmClient:
         system_prompt: str,
         user_prompt: str,
         max_tokens: int | None = None,
+        attempts: int = 1,
     ) -> dict[str, Any]:
         if not self.base_url or not self.model:
             raise LlmError("视觉大模型地址或模型名未配置")
         api_key = self._key()
-        payload = {
-            "model": self.model,
-            "temperature": 0,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": user_prompt},
-                        {"type": "image_url", "image_url": {"url": _image_data_url(image_path)}},
-                    ],
-                },
-            ],
-        }
-        if max_tokens is not None:
-            payload["max_tokens"] = max(64, int(max_tokens))
+        image_url = _image_data_url(image_path)
+        total_attempts = max(1, int(attempts))
+        last_error = "视觉大模型未返回可解析的 JSON 对象"
+        for attempt in range(total_attempts):
+            payload = {
+                "model": self.model,
+                "temperature": 0,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": user_prompt},
+                            {"type": "image_url", "image_url": {"url": image_url}},
+                        ],
+                    },
+                ],
+            }
+            if max_tokens is not None:
+                payload["max_tokens"] = max(64, int(max_tokens))
+            try:
+                data = self._request_chat(payload, api_key)
+            except urllib.error.HTTPError as exc:
+                detail = ""
+                try:
+                    detail = exc.read().decode("utf-8", "replace")[:300]
+                except Exception:
+                    detail = ""
+                if exc.code in {400, 404, 422} and "response_format" in payload:
+                    payload.pop("response_format", None)
+                    try:
+                        data = self._request_chat(payload, api_key)
+                    except Exception as retry_exc:
+                        last_error = f"视觉大模型请求失败：{retry_exc}"
+                        self._record_usage({}, success=False, error=last_error)
+                        if attempt + 1 < total_attempts:
+                            time.sleep(0.6 * (attempt + 1))
+                            continue
+                        raise LlmError(last_error) from retry_exc
+                else:
+                    last_error = f"视觉大模型请求失败：HTTP {exc.code} {detail}".strip()
+                    self._record_usage({}, success=False, error=last_error)
+                    if exc.code in {408, 409, 425, 429} or exc.code >= 500:
+                        if attempt + 1 < total_attempts:
+                            time.sleep(0.6 * (attempt + 1))
+                            continue
+                    raise LlmError(last_error) from exc
+            except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
+                last_error = f"视觉大模型请求失败：{exc}"
+                self._record_usage({}, success=False, error=last_error)
+                if attempt + 1 < total_attempts:
+                    time.sleep(0.6 * (attempt + 1))
+                    continue
+                raise LlmError(last_error) from exc
+
+            usage = data.get("usage", {}) if isinstance(data, dict) else {}
+            usage = usage if isinstance(usage, dict) else {}
+            try:
+                content = data["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError) as exc:
+                last_error = "视觉大模型响应缺少 message.content"
+                self._record_usage(usage, success=False, error=last_error)
+                if attempt + 1 < total_attempts:
+                    time.sleep(0.6 * (attempt + 1))
+                    continue
+                raise LlmError(last_error) from exc
+            if isinstance(content, dict):
+                value = content
+                text = json.dumps(content, ensure_ascii=False)
+            else:
+                if isinstance(content, list):
+                    content = "".join(str(item.get("text", "")) for item in content if isinstance(item, dict))
+                if not isinstance(content, str):
+                    last_error = "视觉大模型返回内容不是文本或 JSON 对象"
+                    self._record_usage(usage, success=False, error=last_error)
+                    if attempt + 1 < total_attempts:
+                        time.sleep(0.6 * (attempt + 1))
+                        continue
+                    raise LlmError(last_error)
+                text = content.strip()
+                value = extract_json_object(text)
+            if value is not None:
+                self._record_usage(usage, success=True)
+                return value
+            snippet = re.sub(r"\s+", " ", text)[:220]
+            last_error = f"视觉大模型没有返回 JSON 对象；原始响应片段：{snippet or '（空）'}"
+            self._record_usage(usage, success=False, error=last_error)
+            if attempt + 1 < total_attempts:
+                time.sleep(0.6 * (attempt + 1))
+        raise LlmError(last_error)
+
+    def _request_chat(self, payload: dict[str, Any], api_key: str) -> dict[str, Any]:
         request = urllib.request.Request(
             self.base_url + "/chat/completions",
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
             method="POST",
         )
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
-                data = json.loads(response.read().decode("utf-8"))
-        except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
-            self._record_usage({}, success=False, error=str(exc))
-            raise LlmError(f"视觉大模型请求失败：{exc}") from exc
-        usage = data.get("usage", {}) if isinstance(data, dict) else {}
-        self._record_usage(usage if isinstance(usage, dict) else {}, success=True)
-        try:
-            content = data["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise LlmError("视觉大模型响应缺少 message.content") from exc
-        if isinstance(content, list):
-            content = "".join(str(item.get("text", "")) for item in content if isinstance(item, dict))
-        if not isinstance(content, str):
-            raise LlmError("视觉大模型返回内容不是文本")
-        text = content.strip()
-        if text.startswith("```"):
-            lines = [line for line in text.splitlines() if not line.strip().startswith("```")]
-            text = "\n".join(lines).strip()
-        start, end = text.find("{"), text.rfind("}")
-        if start < 0 or end <= start:
-            raise LlmError("视觉大模型没有返回 JSON 对象")
-        try:
-            value = json.loads(text[start : end + 1])
-        except json.JSONDecodeError as exc:
-            raise LlmError("视觉大模型 JSON 无法解析") from exc
-        if not isinstance(value, dict):
-            raise LlmError("视觉大模型 JSON 根节点必须为对象")
-        return value
+        with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        if not isinstance(data, dict):
+            raise json.JSONDecodeError("响应根节点不是对象", str(data), 0)
+        return data

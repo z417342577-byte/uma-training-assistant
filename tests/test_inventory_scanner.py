@@ -6,7 +6,9 @@ import uuid
 from pathlib import Path
 
 from uma_assistant.devices.base import CapturedViewport
+from uma_assistant.recognition.llm import LlmError
 from uma_assistant.recognition.inventory_scanner import InventoryScanError, InventoryScanResult, VisionInventoryScanner
+from uma_assistant.recognition.windows_ocr import OcrLine, OcrResult
 from uma_assistant.runtime.paths import AppPaths
 from uma_assistant.service import AppService
 
@@ -31,7 +33,20 @@ class FakeSequenceLlm:
         self.responses = list(responses)
 
     def complete_json(self, image_path, *, system_prompt, user_prompt, **kwargs):
-        return self.responses.pop(0)
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
+class FakeDetailOcr:
+    def recognize(self, image_path, *, language="ja", crop=None, scale=1.0):
+        return OcrResult(
+            language,
+            1881,
+            1058,
+            [OcrLine("固有ホーナス"), OcrLine("サポト効果"), OcrLine("閉じる")],
+        )
 
 
 class InventoryScannerTests(unittest.TestCase):
@@ -126,6 +141,75 @@ class InventoryScannerTests(unittest.TestCase):
         self.assertAlmostEqual(backend.taps[0][0], 0.17)
         self.assertEqual(sum(1 for x, y in backend.taps if abs(x - 0.429) < 0.01), 2)
         self.assertAlmostEqual(backend.taps[-1][0], 0.276)
+
+    def test_support_scan_retries_invalid_models_and_keeps_scanning(self) -> None:
+        backend = FakeBackend()
+        card1 = {
+            "page_type": "support_card_detail",
+            "support_card": {"display_name": "[卡一] チームA", "rarity": "SSR", "card_type": "速度", "limit_break": 4},
+        }
+        card3 = {
+            "page_type": "other",
+            "support_card": {"display_name": "[卡三] チームC", "rarity": "SR", "card_type": "力量", "limit_break": 1},
+        }
+        llm = FakeSequenceLlm(
+            [
+                {"page_type": "support_card_detail", "support_card": None},
+                card1,
+                LlmError("视觉大模型没有返回 JSON 对象"),
+                LlmError("视觉大模型没有返回 JSON 对象"),
+                card3,
+                card3,
+            ]
+        )
+        scanner = VisionInventoryScanner(
+            llm,
+            settle_seconds=0,
+            ocr_engine=FakeDetailOcr(),
+            parse_attempts=2,
+            max_consecutive_failures=3,
+        )
+        result = scanner.scan("support_cards", "acc_1", backend, self.root / "screens")
+        self.assertEqual([item["display_name"] for item in result.records], ["[卡一]チームA", "[卡三]チームC"])
+        self.assertEqual(result.stopped_reason, "repeated_card_or_end")
+        self.assertTrue(any("第 2 张支援卡解析失败" in warning for warning in result.warnings))
+
+    def test_support_scan_stops_only_after_consecutive_parse_failures(self) -> None:
+        backend = FakeBackend()
+        llm = FakeSequenceLlm([LlmError("bad json")] * 6)
+        scanner = VisionInventoryScanner(
+            llm,
+            settle_seconds=0,
+            ocr_engine=FakeDetailOcr(),
+            parse_attempts=2,
+            max_consecutive_failures=3,
+        )
+        result = scanner.scan("support_cards", "acc_1", backend, self.root / "screens")
+        self.assertEqual(result.records, [])
+        self.assertEqual(result.stopped_reason, "consecutive_parse_failures")
+        self.assertEqual(len(result.warnings), 3)
+
+    def test_support_scan_retries_opening_first_card(self) -> None:
+        backend = FakeBackend()
+        llm = FakeSequenceLlm(
+            [
+                {"page_type": "support_card_list"},
+                {
+                    "page_type": "support_card_detail",
+                    "support_card": {"display_name": "[卡一] チームA", "rarity": "SSR", "card_type": "速度"},
+                },
+                {
+                    "page_type": "support_card_detail",
+                    "support_card": {"display_name": "[卡一] チームA", "rarity": "SSR", "card_type": "速度"},
+                },
+            ]
+        )
+        scanner = VisionInventoryScanner(llm, settle_seconds=0, page_retries=2)
+        result = scanner.scan("support_cards", "acc_1", backend, self.root / "screens")
+        self.assertEqual(len(result.records), 1)
+        self.assertEqual(result.stopped_reason, "repeated_card_or_end")
+        self.assertTrue(any("第 1 次点击首卡" in warning for warning in result.warnings))
+        self.assertEqual(len(backend.taps), 4)
 
     def test_confirmed_scan_result_imports_into_account_library(self) -> None:
         service = AppService(AppPaths(self.root / "app"), bundled_catalog_path=self.root / "missing.json")

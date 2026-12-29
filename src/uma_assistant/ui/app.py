@@ -982,7 +982,7 @@ class FormationPage(BasePage):
 
     def _scan(self, scan_type: str) -> None:
         account_id = self._account_id()
-        if not account_id:
+        if scan_type != "support_cards" and not account_id:
             messagebox.showwarning("没有账号", "请先到运行状态页登记当前账号。", parent=self)
             return
         if scan_type == "race_schedule":
@@ -1002,21 +1002,18 @@ class FormationPage(BasePage):
             messagebox.showwarning("模型未配置", "请先在“助手设置 → AI 模型”填写兼容地址和视觉模型名称。", parent=self)
             self.app.show_page("settings")
             return
-        labels = {"support_cards": "支援卡选择列表", "characters": "马娘卡一览列表", "hall_of_fame": "殿堂马娘列表"}
-        if not messagebox.askyesno(
-            "开始只读库存扫描",
-            f"请先在游戏中打开“{labels[scan_type]}”并停在列表顶部。\n\n"
-            "程序将逐屏截图，使用视觉大模型解析可见条目，向下滚动并去重；不会点击“決定”，也不会修改编成。",
-            parent=self,
-        ):
-            return
         self.scan_in_progress = True
-        self.scan_status_label.configure(text="扫描中… 只读模式")
+        self.scan_status_label.configure(
+            text="扫描中… 自动确认账号并导航" if scan_type == "support_cards" else "扫描中… 只读模式"
+        )
         self.scan_queue = queue.Queue()
 
         def worker() -> None:
             try:
-                result = self.service.run_inventory_scan(scan_type, account_id, max_screens=30)
+                if scan_type == "support_cards":
+                    result = self.service.run_automatic_support_card_scan(max_screens=600)
+                else:
+                    result = self.service.run_inventory_scan(scan_type, account_id, max_screens=30)
                 self.scan_queue.put((result, None))
             except Exception as exc:
                 self.scan_queue.put((None, exc))
@@ -1045,9 +1042,15 @@ class FormationPage(BasePage):
         lines = [f"· {item.get('display_name', '?')}  {item.get('rarity', '')}  {item.get('card_type', item.get('variant', ''))}" for item in preview]
         if len(result.records) > len(preview):
             lines.append(f"… 另有 {len(result.records) - len(preview)} 条")
+        warning_text = ""
+        if result.warnings:
+            warning_text = "\n\n警告：\n" + "\n".join(f"· {item}" for item in result.warnings[:3])
         if not messagebox.askyesno(
             "确认导入扫描结果",
-            f"读取 {result.screens} 屏，识别 {len(result.records)} 条。\n\n" + "\n".join(lines) + "\n\n是否导入当前账号库存？",
+            f"读取 {result.screens} 屏，识别 {len(result.records)} 条。\n\n"
+            + "\n".join(lines)
+            + warning_text
+            + "\n\n是否导入当前账号库存？",
             parent=self,
         ):
             return

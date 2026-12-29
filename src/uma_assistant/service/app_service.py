@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -653,6 +654,10 @@ class AppService:
             ocr_engine=WindowsOcrEngine(),
             ui_pack=self.ui_pack(),
             click_executor=executor,
+            parse_attempts=3,
+            page_retries=3,
+            max_consecutive_failures=3,
+            event_log=self.event_log,
         )
         self.event_log.write("inventory_scan.started", "库存只读扫描开始", scan_type=scan_type, account_id=account_id)
         try:
@@ -670,6 +675,113 @@ class AppService:
             warnings=result.warnings[:10],
         )
         return result
+
+    def run_automatic_support_card_scan(self, *, max_screens: int = 600):
+        from uma_assistant.recognition.inventory_scanner import InventoryScanError, VisionInventoryScanner
+        from uma_assistant.recognition.windows_ocr import WindowsOcrEngine
+        from uma_assistant.workflows.game_navigation import GamePageNavigator, NavigationError
+
+        settings = self.settings()
+        if not settings.llm_scan_enabled or not settings.llm_use_library_scan:
+            raise InventoryScanError("库存扫描需要先在“助手设置 → AI 模型”中启用“资料库与库存扫描”")
+        if not settings.llm_base_url or not settings.llm_model:
+            raise InventoryScanError("请先配置视觉模型地址和模型名称")
+        backend, _device = self.connect_startup_backend()
+        task = self.active_task()
+        executor = GameClickExecutor(
+            backend,
+            self.paths.screenshots_dir,
+            event_log=self.event_log,
+            task_id=task.task_id if task else "",
+            settle_seconds=0.25,
+        )
+        ocr_engine = WindowsOcrEngine()
+        navigator = GamePageNavigator(
+            backend,
+            executor,
+            ocr_engine,
+            self.paths.screenshots_dir,
+            ui_pack=self.ui_pack(),
+            settle_seconds=0.85,
+        )
+        self.event_log.write(
+            "inventory_scan.automatic_started",
+            "开始自动扫描支援卡：先确认账号，再导航到支援卡一览",
+            task_id=task.task_id if task else "",
+        )
+        try:
+            try:
+                profile_page = navigator.goto_profile()
+            except NavigationError as exc:
+                raise InventoryScanError(f"无法自动进入游戏个人资料页：{exc}") from exc
+            reader = self.account_profile_reader()
+            read = reader.read(profile_page.image_path)
+            for attempt in range(2):
+                if read.page == "profile" and read.trainer_id and read.trainer_name:
+                    break
+                time.sleep(0.7)
+                try:
+                    profile_page = navigator.goto_profile()
+                except NavigationError as exc:
+                    raise InventoryScanError(f"无法自动进入游戏个人资料页：{exc}") from exc
+                read = reader.read(profile_page.image_path)
+            if read.page != "profile" or not read.trainer_id:
+                raise InventoryScanError("已打开个人资料页，但未能读取训练员 ID；已重试 3 次后停止")
+            if not read.trainer_name:
+                raise InventoryScanError("已读取训练员 ID，但昵称连续识别失败，无法安全确认当前账号")
+            if task is not None:
+                identity, _bound_task = self.identify_and_bind_task(task.task_id, read.trainer_id, read.trainer_name)
+            else:
+                identity = self.identify_and_register_account(read.trainer_id, read.trainer_name)
+            if identity.status == "confirmation_required":
+                raise InventoryScanError(identity.message + "；为避免账号混用，扫描已暂停")
+            if identity.status not in {"matched", "created"} or not identity.account_id:
+                raise InventoryScanError(identity.message or "无法确认当前账号")
+            account_id = identity.account_id
+            self.event_log.write(
+                "inventory_scan.account_confirmed",
+                "已通过游戏个人资料确认当前账号",
+                account_id=account_id,
+                trainer_id=identity.trainer_id,
+                trainer_name=identity.trainer_name,
+                status=identity.status,
+            )
+            try:
+                navigator.goto_support_list()
+            except NavigationError as exc:
+                raise InventoryScanError(f"无法自动进入支援卡一览：{exc}") from exc
+            self.event_log.write(
+                "inventory_scan.navigation_completed",
+                "已进入支援卡一览，开始逐张读取详情",
+                account_id=account_id,
+            )
+            client = self.create_llm_client(purpose="library_scan_support_cards")
+            scanner = VisionInventoryScanner(
+                client,
+                max_screens=max(1, int(max_screens)),
+                model_name=settings.llm_model,
+                ocr_engine=ocr_engine,
+                ui_pack=self.ui_pack(),
+                click_executor=executor,
+                parse_attempts=3,
+                page_retries=3,
+                max_consecutive_failures=3,
+                event_log=self.event_log,
+            )
+            result = scanner.scan("support_cards", account_id, backend, self.paths.screenshots_dir)
+            self.event_log.write(
+                "inventory_scan.completed",
+                "支援卡自动扫描结束",
+                scan_type="support_cards",
+                account_id=account_id,
+                screens=result.screens,
+                records=len(result.records),
+                stopped_reason=result.stopped_reason,
+                warnings=result.warnings[:10],
+            )
+            return result
+        finally:
+            executor.restore_window_position()
 
     def import_inventory_scan(self, result, *, confirm: bool = False) -> dict[str, Any]:
         if not confirm:

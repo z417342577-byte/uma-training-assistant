@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from uma_assistant.devices.base import NormalizedPoint
+from uma_assistant.recognition.uma_pages import classify_uma_page, compact_ocr_text, is_support_detail_text, normalize_ocr_marks
 from uma_assistant.runtime.screenshots import crop_rgb_png, save_bgra_png
 
 
@@ -72,6 +73,10 @@ class VisionInventoryScanner:
         ocr_engine=None,
         ui_pack=None,
         click_executor=None,
+        parse_attempts: int = 3,
+        page_retries: int = 3,
+        max_consecutive_failures: int = 3,
+        event_log=None,
     ) -> None:
         self.llm_client = llm_client
         self.max_screens = max(1, int(max_screens))
@@ -81,6 +86,14 @@ class VisionInventoryScanner:
         self.ocr_engine = ocr_engine
         self.ui_pack = ui_pack
         self.click_executor = click_executor
+        self.parse_attempts = max(1, int(parse_attempts))
+        self.page_retries = max(1, int(page_retries))
+        self.max_consecutive_failures = max(1, int(max_consecutive_failures))
+        self.event_log = event_log
+
+    def _event(self, kind: str, message: str, **details) -> None:
+        if self.event_log is not None:
+            self.event_log.write(kind, message, **details)
 
     def _point(self, name: str, default: tuple[float, float]) -> NormalizedPoint:
         if self.ui_pack is not None:
@@ -330,30 +343,137 @@ class VisionInventoryScanner:
             "你是《赛马娘》日语客户端的単张支援卡详情页抽取器。只读取当前详情弹窗，不读取右侧模糊菜单。"
             "返回紧凑 JSON，不要 Markdown、解释或推理过程。固定结构："
             '{"page_type":"support_card_detail","support_card":{"display_name":"完整日文卡名","rarity":"SSR/SR/R","card_type":"速度/耐力/力量/毅力/智力/友人/グループ等","level":0,"limit_break":0,"confidence":0.0},"confidence":0.0}。'
+            "support_card 必须是 JSON 对象，不能是字符串、数组或 null；看不清的字段填 0 或空字符串，不要输出额外说明。"
+            "只要画面有“固有ボーナス”“サポート効果”或“閉じる”等详情弹窗特征，page_type 就必须为 support_card_detail。"
             "display_name 要合并方括号内的卡名和下方角色/团队名，例如 `[卡名] チーム＜シリウス＞`；不能只返回团队名。"
             "稀有度从左上角 SSR/SR/R 读取；突破数数卡面下方已点亮的菱形，最多 4；详情页没有显示等级时 level 填 0。"
         )
         return system, "读取当前这一张支援卡的详情并严格返回 JSON。"
 
-    def _detail_ocr_hint(self, screenshot: str | Path) -> str:
+    def _detail_ocr_context(self, screenshot: str | Path) -> tuple[str, str]:
         if self.ocr_engine is None:
-            return ""
+            return "", ""
         try:
             result = self.ocr_engine.recognize(screenshot, language="ja")
         except Exception:
-            return ""
+            return "", ""
         hints: list[str] = []
+        raw_lines: list[str] = []
         for line in result.lines:
             text = line.text.strip()
             if not text or "UmamusumePrettyDerby" in text:
                 continue
+            raw_lines.append(text)
             if line.words:
                 min_x = min(word.x for word in line.words)
                 min_y = min(word.y for word in line.words)
                 if min_y > result.image_height * 0.35 or min_x > result.image_width * 0.58:
                     continue
             hints.append(text)
-        return "；".join(hints[:12])
+        return "；".join(hints[:12]), compact_ocr_text(raw_lines)
+
+    def _detail_ocr_hint(self, screenshot: str | Path) -> str:
+        hint, _raw = self._detail_ocr_context(screenshot)
+        return hint
+
+    def _support_card_payload(self, data: dict[str, Any]) -> dict[str, Any] | None:
+        raw = self._first_dict(data, ("support_card", "card", "support_cards", "entries", "data"))
+        if raw is not None:
+            return dict(raw)
+        value = data.get("support_card", data.get("card"))
+        if isinstance(value, str) and value.strip():
+            return {
+                "display_name": value.strip(),
+                "rarity": data.get("rarity", ""),
+                "card_type": data.get("card_type", data.get("type", "")),
+                "limit_break": data.get("limit_break", data.get("uncap_level", 0)),
+                "level": data.get("level", 0),
+            }
+        if isinstance(data.get("display_name"), str):
+            return dict(data)
+        return None
+
+    def _analyze_support_detail(
+        self,
+        backend,
+        directory: Path,
+        index: int,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> tuple[dict[str, Any] | None, bool, str, Path]:
+        captured = backend.capture_game_viewport()
+        screenshot = save_bgra_png(directory / f"scan-support-detail-{index + 1:04d}.png", captured)
+        crop = crop_rgb_png(
+            screenshot,
+            directory / f"scan-support-detail-{index + 1:04d}-crop.png",
+            SUPPORT_DETAIL_CROP,
+        )
+        ocr_hint, ocr_text = self._detail_ocr_context(screenshot)
+        normalized_ocr = normalize_ocr_marks(ocr_text)
+        ocr_is_detail = classify_uma_page(ocr_text) == "support_card_detail" or is_support_detail_text(normalized_ocr)
+        last_error = "模型没有返回可用的支援卡对象"
+        for attempt in range(self.parse_attempts):
+            retry_note = ""
+            if attempt:
+                retry_note = "\n上一次回复未通过结构校验；请重新读取当前图片，只返回规定的 JSON 对象，support_card 必须是对象。"
+            detail_user_prompt = user_prompt + retry_note
+            if ocr_hint:
+                detail_user_prompt += f"\nWindows OCR 辅助线索（可能有误，请与图像核对）：{ocr_hint}"
+            try:
+                data = self.llm_client.complete_json(
+                    crop,
+                    system_prompt=system_prompt,
+                    user_prompt=detail_user_prompt,
+                    max_tokens=700,
+                    attempts=1,
+                )
+            except Exception as exc:
+                last_error = str(exc)
+                self._event(
+                    "inventory_scan.parse_retry",
+                    "支援卡详情模型解析失败，准备重试",
+                    card_index=index + 1,
+                    attempt=attempt + 1,
+                    error=last_error[:300],
+                )
+                if attempt + 1 < self.parse_attempts:
+                    time.sleep(min(0.6 * (attempt + 1), 2.0))
+                continue
+            page_type = str(data.get("page_type", "unknown")).strip().casefold()
+            model_is_detail = "detail" in page_type or "詳細" in page_type or "详情" in page_type
+            if not ocr_is_detail and not model_is_detail:
+                keys = ", ".join(str(item) for item in data.keys())
+                return None, False, f"当前画面不是支援卡详情页（page_type={page_type}，字段=[{keys}]）", screenshot
+            raw_card = self._support_card_payload(data)
+            if raw_card is None:
+                keys = ", ".join(str(item) for item in data.keys())
+                last_error = f"详情页响应缺少 support_card 对象，响应字段=[{keys}]"
+                self._event(
+                    "inventory_scan.parse_retry",
+                    "支援卡详情响应结构不完整，准备重试",
+                    card_index=index + 1,
+                    attempt=attempt + 1,
+                    error=last_error,
+                )
+                if attempt + 1 < self.parse_attempts:
+                    time.sleep(min(0.6 * (attempt + 1), 2.0))
+                continue
+            raw_card.setdefault("card_name", raw_card.get("display_name") or raw_card.get("name") or raw_card.get("title"))
+            entry = self._normalize_entry("support_cards", raw_card)
+            if entry is None:
+                last_error = "详情页卡名缺失、过长或结构无效"
+                self._event(
+                    "inventory_scan.parse_retry",
+                    "支援卡详情卡名无效，准备重试",
+                    card_index=index + 1,
+                    attempt=attempt + 1,
+                    error=last_error,
+                )
+                if attempt + 1 < self.parse_attempts:
+                    time.sleep(min(0.6 * (attempt + 1), 2.0))
+                continue
+            return entry, True, "", screenshot
+        return None, True, last_error, screenshot
 
     def _scan_support_card_details(self, account_id: str, backend, screenshots_dir: str | Path) -> InventoryScanResult:
         result = InventoryScanResult(scan_type="support_cards", account_id=account_id)
@@ -361,64 +481,105 @@ class VisionInventoryScanner:
         system_prompt, user_prompt = self._support_detail_prompt()
         seen: set[str] = set()
         opened = False
+        current_entry: dict[str, Any] | None = None
+        current_error = ""
+        consecutive_failures = 0
         try:
-            self._click(backend, "support_list.first_card", (SUPPORT_FIRST_CARD_TARGET.x, SUPPORT_FIRST_CARD_TARGET.y), "点击支援卡列表首张卡", "support_card_list")
-            time.sleep(self.settle_seconds)
-            for index in range(self.max_screens):
-                captured = backend.capture_game_viewport()
-                screenshot = save_bgra_png(directory / f"scan-support-detail-{index + 1:04d}.png", captured)
-                crop = crop_rgb_png(
-                    screenshot,
-                    directory / f"scan-support-detail-{index + 1:04d}-crop.png",
-                    SUPPORT_DETAIL_CROP,
+            for open_attempt in range(self.page_retries):
+                self._click(
+                    backend,
+                    "support_list.first_card",
+                    (SUPPORT_FIRST_CARD_TARGET.x, SUPPORT_FIRST_CARD_TARGET.y),
+                    "点击支援卡列表首张卡",
+                    "support_card_list",
                 )
-                result.screenshots.append(str(screenshot))
-                result.screens += 1
-                ocr_hint = self._detail_ocr_hint(screenshot)
-                detail_user_prompt = user_prompt + (f"\nWindows OCR 辅助线索（可能有误，请与图像核对）：{ocr_hint}" if ocr_hint else "")
-                try:
-                    data = self.llm_client.complete_json(crop, system_prompt=system_prompt, user_prompt=detail_user_prompt, max_tokens=700)
-                except Exception as exc:
-                    raise InventoryScanError(f"第 {index + 1} 张支援卡详情解析失败：{exc}") from exc
-                page_type = str(data.get("page_type", "unknown")).strip().casefold()
-                if index == 0 and "support" not in page_type and "サポート" not in page_type:
-                    keys = ", ".join(str(item) for item in data.keys())
-                    raise InventoryScanError(f"点击首张卡后未识别到支援卡详情页（page_type={page_type}，字段=[{keys}]）")
-                if "detail" not in page_type and "詳細" not in page_type and "详情" not in page_type:
-                    result.stopped_reason = "left_detail_page"
+                time.sleep(self.settle_seconds)
+                entry, is_detail, error, screenshot = self._analyze_support_detail(
+                    backend, directory, 0, system_prompt, user_prompt
+                )
+                if is_detail:
+                    opened = True
+                    current_entry = entry
+                    current_error = error
+                    result.screenshots.append(str(screenshot))
+                    result.screens += 1
                     break
-                opened = True
-                raw_card = self._first_dict(data, ("support_card", "card", "support_cards", "entries", "data"))
-                if raw_card is None:
-                    keys = ", ".join(str(item) for item in data.keys())
-                    result.warnings.append(f"第 {index + 1} 张详情页没有卡片对象，响应字段=[{keys}]")
-                    result.stopped_reason = "empty_detail_response"
-                    break
-                raw_card.setdefault("card_name", raw_card.get("display_name") or raw_card.get("name") or raw_card.get("title"))
-                entry = self._normalize_entry("support_cards", raw_card)
-                if entry is None:
-                    result.warnings.append(f"第 {index + 1} 张详情页卡名无效")
-                    result.stopped_reason = "invalid_detail_entry"
-                    break
-                identity = self._identity("support_cards", entry)
-                if identity in seen:
-                    result.stopped_reason = "repeated_card_or_end"
-                    break
-                seen.add(identity)
-                result.records.append(entry)
+                result.warnings.append(f"第 {open_attempt + 1} 次点击首卡未进入详情页：{error}")
+                self._event(
+                    "inventory_scan.open_detail_retry",
+                    "点击首张支援卡后未进入详情页，准备重试",
+                    attempt=open_attempt + 1,
+                    error=error,
+                )
+                if open_attempt + 1 < self.page_retries:
+                    time.sleep(min(0.8 * (open_attempt + 1), 2.0))
+            if not opened:
+                result.stopped_reason = "could_not_open_detail"
+                result.warnings.append(f"连续 {self.page_retries} 次点击首卡仍未进入支援卡详情页")
+                return self._finish_scan_result(result)
+
+            for index in range(self.max_screens):
+                if current_entry is not None:
+                    identity = self._identity("support_cards", current_entry)
+                    if identity in seen:
+                        result.stopped_reason = "repeated_card_or_end"
+                        break
+                    seen.add(identity)
+                    result.records.append(current_entry)
+                    consecutive_failures = 0
+                else:
+                    consecutive_failures += 1
+                    result.warnings.append(f"第 {index + 1} 张支援卡解析失败：{current_error}")
+                    self._event(
+                        "inventory_scan.card_failed",
+                        "单张支援卡多次解析失败，保留警告并继续下一张",
+                        card_index=index + 1,
+                        consecutive_failures=consecutive_failures,
+                        error=current_error[:300],
+                    )
+                    if consecutive_failures >= self.max_consecutive_failures:
+                        result.stopped_reason = "consecutive_parse_failures"
+                        break
                 if index + 1 >= self.max_screens:
                     result.stopped_reason = "max_cards"
                     break
-                self._click(backend, "support_detail.next_arrow", (SUPPORT_NEXT_ARROW_TARGET.x, SUPPORT_NEXT_ARROW_TARGET.y), "点击支援卡详情下一张", "support_card_detail")
+                self._click(
+                    backend,
+                    "support_detail.next_arrow",
+                    (SUPPORT_NEXT_ARROW_TARGET.x, SUPPORT_NEXT_ARROW_TARGET.y),
+                    "点击支援卡详情下一张",
+                    "support_card_detail",
+                )
                 time.sleep(self.settle_seconds)
+                entry, is_detail, error, screenshot = self._analyze_support_detail(
+                    backend, directory, index + 1, system_prompt, user_prompt
+                )
+                if not is_detail:
+                    result.stopped_reason = "left_detail_page"
+                    result.warnings.append(error)
+                    break
+                result.screenshots.append(str(screenshot))
+                result.screens += 1
+                current_entry = entry
+                current_error = error
         finally:
             if opened:
                 try:
-                    self._click(backend, "support_detail.close", (SUPPORT_DETAIL_CLOSE_TARGET.x, SUPPORT_DETAIL_CLOSE_TARGET.y), "关闭支援卡详情页", "support_card_detail")
+                    self._click(
+                        backend,
+                        "support_detail.close",
+                        (SUPPORT_DETAIL_CLOSE_TARGET.x, SUPPORT_DETAIL_CLOSE_TARGET.y),
+                        "关闭支援卡详情页",
+                        "support_card_detail",
+                    )
                     time.sleep(min(self.settle_seconds, 0.8))
                 except Exception as exc:
                     result.warnings.append(f"关闭支援卡详情页失败：{exc}")
         if not result.stopped_reason:
             result.stopped_reason = "completed"
+        return self._finish_scan_result(result)
+
+    @staticmethod
+    def _finish_scan_result(result: InventoryScanResult) -> InventoryScanResult:
         result.finished_at = datetime.now(timezone.utc).isoformat()
         return result
