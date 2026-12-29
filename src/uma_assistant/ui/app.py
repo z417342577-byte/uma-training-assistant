@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import shutil
 import subprocess
 import sys
+import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -453,6 +455,7 @@ class FormDialog(simpledialog.Dialog):
 class FormationPage(BasePage):
     def __init__(self, parent, app):
         super().__init__(parent, app)
+        self.scan_in_progress = False
         self.account_map: dict[str, str] = {}
         self.trees: dict[str, ttk.Treeview] = {}
         self.rows: dict[str, list] = {}
@@ -466,6 +469,8 @@ class FormationPage(BasePage):
         ttk.Button(bar, text="导入账号资料包", style="Accent.TButton", command=self._import_account_package).pack(side="left", padx=8)
         ttk.Button(bar, text="登记／切换账号", command=lambda: self.app.show_page("runtime")).pack(side="left", padx=4)
         ttk.Label(bar, text="资料包可同时更新马娘卡、支援卡、殿堂马娘、比赛与日程", style="CardMuted.TLabel").pack(side="left", padx=8)
+        self.scan_status_label = ttk.Label(bar, text="", style="CardMuted.TLabel")
+        self.scan_status_label.pack(side="right", padx=10)
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True)
         self.tab_support = tk.Frame(self.notebook, bg=COLORS["background"])
@@ -978,16 +983,76 @@ class FormationPage(BasePage):
     def _scan(self, scan_type: str) -> None:
         account_id = self._account_id()
         if not account_id:
-            messagebox.showwarning("没有账号", "请先创建并选择账号。", parent=self)
+            messagebox.showwarning("没有账号", "请先到运行状态页登记当前账号。", parent=self)
             return
-        result = self.service.scan_account_library(scan_type, account_id)
-        details = "\n".join(f"· {item}" for item in result.errors)
-        message = result.message + (f"\n\n{details}" if details else "")
-        if result.status == "completed":
-            messagebox.showinfo("扫描完成", message, parent=self)
-            self._refresh_data()
-        else:
-            messagebox.showwarning("扫描暂停", message, parent=self)
+        if scan_type == "race_schedule":
+            result = self.service.scan_account_library(scan_type, account_id)
+            details = "\n".join(f"· {item}" for item in result.errors)
+            messagebox.showwarning("扫描暂停", result.message + (f"\n\n{details}" if details else ""), parent=self)
+            return
+        if self.scan_in_progress:
+            messagebox.showinfo("扫描进行中", "当前已有库存扫描任务在运行，请等待完成。", parent=self)
+            return
+        settings = self.service.settings()
+        if not settings.llm_scan_enabled or not settings.llm_use_library_scan:
+            messagebox.showwarning("需要视觉模型", "库存扫描按初星助手的只读列表模式运行，需要先在“助手设置 → AI 模型”启用资料库扫描。", parent=self)
+            self.app.show_page("settings")
+            return
+        if not settings.llm_base_url or not settings.llm_model:
+            messagebox.showwarning("模型未配置", "请先在“助手设置 → AI 模型”填写兼容地址和视觉模型名称。", parent=self)
+            self.app.show_page("settings")
+            return
+        labels = {"support_cards": "支援卡选择列表", "characters": "马娘卡一览列表", "hall_of_fame": "殿堂马娘列表"}
+        if not messagebox.askyesno(
+            "开始只读库存扫描",
+            f"请先在游戏中打开“{labels[scan_type]}”并停在列表顶部。\n\n"
+            "程序将逐屏截图，使用视觉大模型解析可见条目，向下滚动并去重；不会点击“決定”，也不会修改编成。",
+            parent=self,
+        ):
+            return
+        self.scan_in_progress = True
+        self.scan_status_label.configure(text="扫描中… 只读模式")
+        self.scan_queue = queue.Queue()
+
+        def worker() -> None:
+            try:
+                result = self.service.run_inventory_scan(scan_type, account_id, max_screens=30)
+                self.scan_queue.put((result, None))
+            except Exception as exc:
+                self.scan_queue.put((None, exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(200, self._poll_scan_result)
+
+    def _poll_scan_result(self) -> None:
+        try:
+            result, error = self.scan_queue.get_nowait()
+        except queue.Empty:
+            self.after(200, self._poll_scan_result)
+            return
+        self.scan_in_progress = False
+        if error is not None:
+            self.scan_status_label.configure(text="扫描失败")
+            self.service.event_log.write("inventory_scan.failed", "库存扫描失败", error=str(error))
+            messagebox.showerror("扫描失败", str(error), parent=self)
+            return
+        self.scan_status_label.configure(text=f"扫描完成：{result.screens} 屏 / {len(result.records)} 条")
+        if not result.records:
+            messagebox.showinfo("扫描完成", f"读取 {result.screens} 屏，未发现可导入条目。停止原因：{result.stopped_reason}", parent=self)
+            return
+        preview = result.records[:8]
+        lines = [f"· {item.get('display_name', '?')}  {item.get('rarity', '')}  {item.get('card_type', item.get('variant', ''))}" for item in preview]
+        if len(result.records) > len(preview):
+            lines.append(f"… 另有 {len(result.records) - len(preview)} 条")
+        if not messagebox.askyesno(
+            "确认导入扫描结果",
+            f"读取 {result.screens} 屏，识别 {len(result.records)} 条。\n\n" + "\n".join(lines) + "\n\n是否导入当前账号库存？",
+            parent=self,
+        ):
+            return
+        report = self.service.import_inventory_scan(result, confirm=True)
+        self.scan_status_label.configure(text=f"已导入 {report['imported']} 条")
+        self._refresh_data()
 
 
 class DevicePage(BasePage):

@@ -157,11 +157,11 @@ $env:PYTHONPATH = "$PWD\src"
 
 账号数据不会跨账号混用。真实游戏账号密码、验证码、Cookie 和截图不要提交到仓库。
 
-资料库扫描的视觉大模型在“助手设置”中配置提供商、OpenAI 兼容地址、模型名和 API Key。API Key 优先使用 Windows DPAPI 本机加密存储，并以环境变量作为备用；不写入数据库、日志或源码。模型只做页面与字段提取，结果经过本地规则校验和用户确认，不能直接点击或改写库存。
+资料库扫描的视觉大模型在“助手设置”中配置提供商、OpenAI 兼容地址、模型名和 API Key。API Key 优先使用 Windows DPAPI 本机加密存储，并以环境变量作为备用；不写入数据库、日志或源码。库存扫描采用只读列表模式：用户先打开支援卡／马娘卡／殿堂列表顶部，程序逐屏截图、模型提取可见条目、向下滚动、去重并判断结束，最后预览确认导入；不会点击“決定”或修改编成。
 
 当前版本已增加 Windows DPAPI 本机凭据存储：在设置页输入的 API Key 使用当前 Windows 用户的 DPAPI 加密，保存在 `data\secrets`，界面和日志只显示是否已保存；环境变量仍作为备用来源。
 
-账号资料包格式示例位于 [docs/account-library-package-example.json](docs/account-library-package-example.json)。导入前会显示各分类数量并要求确认；扫描按钮目前会因为缺少页面标定和扫描适配器而暂停并写入诊断日志。
+账号资料包格式示例位于 [docs/account-library-package-example.json](docs/account-library-package-example.json)。导入前会显示各分类数量并要求确认；未配置视觉模型时库存扫描会提示转到 AI 模型设置，比赛日程扫描仍保持独立暂停状态直到实机日历流程完成标定。
 
 ## 仓库
 

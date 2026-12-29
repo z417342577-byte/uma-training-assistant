@@ -29,7 +29,10 @@ from uma_assistant.domain.models import (
     DeviceDescriptor,
     DeviceProfile,
     ExecutionTarget,
+    HallOfFameEntry,
     MultiRoundTask,
+    OwnedCharacterCard,
+    OwnedSupportCard,
     ScanResult,
     StaminaItemStock,
 )
@@ -527,6 +530,97 @@ class AppService:
             errors=result.errors,
         )
         return result
+
+    def run_inventory_scan(self, scan_type: str, account_id: str, *, max_screens: int = 30):
+        from uma_assistant.recognition.inventory_scanner import InventoryScanError, VisionInventoryScanner
+
+        if scan_type not in {"support_cards", "characters", "hall_of_fame"}:
+            raise ValueError(f"不支持的库存扫描类型：{scan_type}")
+        if not self._account_exists(account_id):
+            raise ValueError("账号不存在")
+        settings = self.settings()
+        if not settings.llm_scan_enabled or not settings.llm_use_library_scan:
+            raise InventoryScanError("库存扫描需要先在“助手设置 → AI 模型”中启用“资料库与库存扫描”")
+        if not settings.llm_base_url or not settings.llm_model:
+            raise InventoryScanError("请先配置视觉模型地址和模型名称")
+        if not settings.startup_backend_id or not settings.startup_device_id:
+            raise InventoryScanError("请先选择启动平台和设备")
+        backend = self.registry.get(settings.startup_backend_id)
+        backend.connect(settings.startup_device_id)
+        client = self.create_llm_client(purpose=f"library_scan_{scan_type}")
+        scanner = VisionInventoryScanner(client, max_screens=max_screens, model_name=settings.llm_model)
+        self.event_log.write("inventory_scan.started", "库存只读扫描开始", scan_type=scan_type, account_id=account_id)
+        result = scanner.scan(scan_type, account_id, backend, self.paths.screenshots_dir)
+        self.event_log.write(
+            "inventory_scan.completed",
+            "库存只读扫描完成",
+            scan_type=scan_type,
+            account_id=account_id,
+            screens=result.screens,
+            records=len(result.records),
+            stopped_reason=result.stopped_reason,
+        )
+        return result
+
+    def import_inventory_scan(self, result, *, confirm: bool = False) -> dict[str, Any]:
+        if not confirm:
+            raise ValueError("扫描结果必须先预览并确认导入")
+        account_id = result.account_id
+        if not self._account_exists(account_id):
+            raise ValueError("账号不存在")
+        count = 0
+        if result.scan_type == "support_cards":
+            for item in result.records:
+                self.account_library.upsert_support_card(
+                    OwnedSupportCard(
+                        account_id=account_id,
+                        card_id=item["card_id"],
+                        display_name=item["display_name"],
+                        rarity=item.get("rarity", ""),
+                        card_type=item.get("card_type", ""),
+                        level=item.get("level", 0),
+                        limit_break=item.get("limit_break", 0),
+                        fingerprint=item.get("fingerprint", ""),
+                        metadata=dict(item.get("metadata", {})),
+                    )
+                )
+                count += 1
+        elif result.scan_type == "characters":
+            for item in result.records:
+                self.account_library.upsert_character(
+                    OwnedCharacterCard(
+                        account_id=account_id,
+                        item_id=item["item_id"],
+                        display_name=item["display_name"],
+                        rarity=item.get("rarity", ""),
+                        variant=item.get("variant", ""),
+                        limit_break=item.get("limit_break", 0),
+                        fingerprint=item.get("fingerprint", ""),
+                        metadata=dict(item.get("metadata", {})),
+                    )
+                )
+                count += 1
+        elif result.scan_type == "hall_of_fame":
+            for item in result.records:
+                self.account_library.upsert_hall_of_fame(
+                    HallOfFameEntry(
+                        account_id=account_id,
+                        entry_id=item["entry_id"],
+                        display_name=item["display_name"],
+                        variant=item.get("variant", ""),
+                        rank=item.get("rank", ""),
+                        rating=item.get("rating", 0),
+                        scenario=item.get("scenario", ""),
+                        fingerprint=item.get("fingerprint", ""),
+                        metadata=dict(item.get("metadata", {})),
+                    )
+                )
+                count += 1
+        else:
+            raise ValueError(f"不支持的扫描类型：{result.scan_type}")
+        report = {"scan_type": result.scan_type, "account_id": account_id, "imported": count, "screens": result.screens}
+        self.event_log.write("inventory_scan.imported", "扫描结果已导入账号库存", **report)
+        return report
 
     def import_catalog_package(self, path: str | Path, *, confirm: bool = False):
         package: CatalogPackage = load_catalog_package(path)
