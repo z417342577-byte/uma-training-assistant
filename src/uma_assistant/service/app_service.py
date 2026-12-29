@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+import threading
 import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -40,6 +41,7 @@ from uma_assistant.domain.models import (
     StaminaItemStock,
 )
 from uma_assistant.runtime.event_log import EventLog
+from uma_assistant.runtime.control import ExecutionControl, RunStopped
 from uma_assistant.runtime.paths import AppPaths
 from uma_assistant.runtime.resources import bundled_catalog_package
 from uma_assistant.runtime.secrets import DpapiSecretStore
@@ -93,7 +95,162 @@ class AppService:
         self.catalog = CatalogService(self.database)
         self.library_scanners: dict[str, Any] = {}
         self.stamina_workflow = StaminaWorkflow(self.stamina_inventory, self.stamina_usage)
+        self._scan_control_lock = threading.RLock()
+        self._scan_control: ExecutionControl | None = None
+        self._last_scan_control: dict[str, Any] | None = None
+        self._task_control_lock = threading.RLock()
+        self._task_control: ExecutionControl | None = None
+        self._task_control_task_id = ""
+        self._last_task_control: dict[str, Any] | None = None
         self._seed_bundled_catalog(bundled_catalog_path)
+
+    def begin_scan_control(self, scan_type: str) -> ExecutionControl:
+        with self._scan_control_lock:
+            if self._scan_control is not None and not self._scan_control.terminal:
+                raise RuntimeError("当前已有扫描任务在运行")
+            control = ExecutionControl(f"scan:{scan_type}")
+            self._scan_control = control
+            self.event_log.write("scan.control.started", "扫描任务进入可控制状态", scan_type=scan_type)
+            return control
+
+    def _acquire_scan_control(self, scan_type: str) -> ExecutionControl:
+        with self._scan_control_lock:
+            if self._scan_control is not None and not self._scan_control.terminal:
+                return self._scan_control
+        return self.begin_scan_control(scan_type)
+
+    def _finish_scan_control(self, control: ExecutionControl, state: str, reason: str = "") -> dict[str, Any]:
+        snapshot = control.finish(state, reason).as_dict()
+        with self._scan_control_lock:
+            self._last_scan_control = snapshot
+            if self._scan_control is control:
+                self._scan_control = None
+        self.event_log.write(
+            "scan.control.finished",
+            "扫描任务控制状态结束",
+            scan_type=control.name.removeprefix("scan:"),
+            state=snapshot["state"],
+            reason=snapshot["reason"],
+        )
+        return snapshot
+
+    def scan_control_snapshot(self) -> dict[str, Any] | None:
+        with self._scan_control_lock:
+            if self._scan_control is not None:
+                return self._scan_control.snapshot().as_dict()
+            return dict(self._last_scan_control) if self._last_scan_control else None
+
+    def pause_scan_control(self) -> dict[str, Any]:
+        with self._scan_control_lock:
+            control = self._scan_control
+        if control is None or control.terminal or not control.request_pause("用户暂停扫描"):
+            raise RuntimeError("当前没有可暂停的扫描任务")
+        snapshot = control.snapshot().as_dict()
+        self.event_log.write("scan.control.paused", "已请求暂停扫描，将在下一个检查点生效", operation=snapshot)
+        return snapshot
+
+    def resume_scan_control(self) -> dict[str, Any]:
+        with self._scan_control_lock:
+            control = self._scan_control
+        if control is None or control.terminal or not control.request_resume():
+            raise RuntimeError("当前扫描任务不在暂停状态")
+        snapshot = control.snapshot().as_dict()
+        self.event_log.write("scan.control.resumed", "已继续扫描任务", operation=snapshot)
+        return snapshot
+
+    def stop_scan_control(self) -> dict[str, Any]:
+        with self._scan_control_lock:
+            control = self._scan_control
+        if control is None or control.terminal or not control.request_stop("用户停止扫描"):
+            raise RuntimeError("当前没有可停止的扫描任务")
+        snapshot = control.snapshot().as_dict()
+        self.event_log.write("scan.control.stopping", "已请求停止扫描，将阻止后续游戏点击", operation=snapshot)
+        return snapshot
+
+    def task_control_snapshot(self) -> dict[str, Any] | None:
+        with self._task_control_lock:
+            if self._task_control is not None:
+                return self._task_control.snapshot().as_dict()
+            return dict(self._last_task_control) if self._last_task_control else None
+
+    def pause_task_control(self) -> dict[str, Any]:
+        with self._task_control_lock:
+            control = self._task_control
+        if control is None or control.terminal or not control.request_pause("用户暂停育成任务"):
+            raise RuntimeError("当前没有可暂停的育成任务")
+        snapshot = control.snapshot().as_dict()
+        self.event_log.write("task.control.paused", "已请求暂停育成任务，将在下一个检查点生效", operation=snapshot)
+        return snapshot
+
+    def resume_task_control(self) -> dict[str, Any]:
+        with self._task_control_lock:
+            control = self._task_control
+        if control is None or control.terminal or not control.request_resume():
+            raise RuntimeError("当前育成任务不在暂停状态")
+        snapshot = control.snapshot().as_dict()
+        self.event_log.write("task.control.resumed", "已继续育成任务", operation=snapshot)
+        return snapshot
+
+    def stop_task_control(self) -> dict[str, Any]:
+        with self._task_control_lock:
+            control = self._task_control
+        if control is None or control.terminal or not control.request_stop("用户停止育成任务"):
+            raise RuntimeError("当前没有可停止的育成任务")
+        snapshot = control.finish("stopped", "用户停止育成任务").as_dict()
+        with self._task_control_lock:
+            self._last_task_control = snapshot
+            self._task_control = None
+            self._task_control_task_id = ""
+        settings = self.settings()
+        settings.active_task_id = ""
+        self.save_settings(settings)
+        self.event_log.write("task.control.stopped", "育成任务已停止", operation=snapshot)
+        return snapshot
+
+    def _active_operation_controls(self) -> list[ExecutionControl]:
+        controls: list[ExecutionControl] = []
+        with self._scan_control_lock:
+            if self._scan_control is not None and not self._scan_control.terminal:
+                controls.append(self._scan_control)
+        with self._task_control_lock:
+            if self._task_control is not None and not self._task_control.terminal:
+                controls.append(self._task_control)
+        return controls
+
+    def current_operation_snapshot(self) -> dict[str, Any] | None:
+        controls = self._active_operation_controls()
+        if controls:
+            current = max(controls, key=lambda item: item.snapshot().created_at)
+            return current.snapshot().as_dict()
+        candidates = [item for item in (self._last_scan_control, self._last_task_control) if item]
+        if not candidates:
+            return None
+        last = max(candidates, key=lambda item: float(item.get("updated_at", 0) or 0))
+        return dict(last)
+
+    def _current_active_operation(self) -> ExecutionControl:
+        controls = self._active_operation_controls()
+        if not controls:
+            raise RuntimeError("当前没有运行中的扫描或育成任务")
+        return max(controls, key=lambda item: item.snapshot().created_at)
+
+    def pause_current_operation(self) -> dict[str, Any]:
+        control = self._current_active_operation()
+        if control.kind == "scan":
+            return self.pause_scan_control()
+        return self.pause_task_control()
+
+    def resume_current_operation(self) -> dict[str, Any]:
+        control = self._current_active_operation()
+        if control.kind == "scan":
+            return self.resume_scan_control()
+        return self.resume_task_control()
+
+    def stop_current_operation(self) -> dict[str, Any]:
+        control = self._current_active_operation()
+        if control.kind == "scan":
+            return self.stop_scan_control()
+        return self.stop_task_control()
 
     def ui_pack(self) -> UiPack | None:
         if not hasattr(self, "_ui_pack_cache"):
@@ -122,6 +279,7 @@ class AppService:
             event_log=self.event_log,
             task_id=task.task_id,
             settle_seconds=settle_seconds,
+            control=self._task_control if self._task_control_task_id == task.task_id else None,
         )
 
     def execute_task_click(self, action_id: str, point: NormalizedPoint, *, label: str = "") -> ClickExecutionResult:
@@ -455,6 +613,16 @@ class AppService:
         settings = self.settings()
         settings.active_task_id = task.task_id
         self.save_settings(settings)
+        with self._task_control_lock:
+            previous = self._task_control
+            if previous is not None and not previous.terminal:
+                previous.request_stop("新任务启动")
+                self._last_task_control = previous.finish("stopped", "新任务启动").as_dict()
+            control = ExecutionControl(f"task:{task.task_id}")
+            self._task_control = control
+            self._task_control_task_id = task.task_id
+            self._last_task_control = control.snapshot().as_dict()
+        self.event_log.write("task.control.started", "育成任务进入可暂停/停止状态", task_id=task.task_id)
         self.event_log.write(
             "task.started",
             "任务已启动，等待运行状态页确认账号",
@@ -628,103 +796,124 @@ class AppService:
         from uma_assistant.recognition.inventory_scanner import InventoryScanError, VisionInventoryScanner
         from uma_assistant.recognition.windows_ocr import WindowsOcrEngine
 
-        if scan_type not in {"support_cards", "characters", "hall_of_fame"}:
-            raise ValueError(f"不支持的库存扫描类型：{scan_type}")
-        if not self._account_exists(account_id):
-            raise ValueError("账号不存在")
-        settings = self.settings()
-        if not settings.llm_scan_enabled or not settings.llm_use_library_scan:
-            raise InventoryScanError("库存扫描需要先在“助手设置 → AI 模型”中启用“资料库与库存扫描”")
-        if not settings.llm_base_url or not settings.llm_model:
-            raise InventoryScanError("请先配置视觉模型地址和模型名称")
-        backend, _device = self.connect_startup_backend()
-        client = self.create_llm_client(purpose=f"library_scan_{scan_type}")
-        effective_max_screens = 600 if scan_type == "support_cards" else max_screens
-        active_task = self.active_task()
-        executor = GameClickExecutor(
-            backend,
-            self.paths.screenshots_dir,
-            event_log=self.event_log,
-            task_id=active_task.task_id if active_task else "",
-            settle_seconds=min(max(0.1, settings.scan_wait_seconds * 0.25), 0.5),
-        )
-        scanner = VisionInventoryScanner(
-            client,
-            max_screens=effective_max_screens,
-            settle_seconds=settings.scan_wait_seconds,
-            model_name=settings.llm_model,
-            ocr_engine=WindowsOcrEngine(),
-            ui_pack=self.ui_pack(),
-            click_executor=executor,
-            parse_attempts=settings.scan_parse_attempts,
-            page_retries=settings.scan_page_retries,
-            max_consecutive_failures=settings.scan_consecutive_failures,
-            event_log=self.event_log,
-        )
-        self.event_log.write("inventory_scan.started", "库存只读扫描开始", scan_type=scan_type, account_id=account_id)
+        control = self._acquire_scan_control(scan_type)
+        executor = None
         try:
+            control.checkpoint("inventory_scan:start")
+            if scan_type not in {"support_cards", "characters", "hall_of_fame"}:
+                raise ValueError(f"不支持的库存扫描类型：{scan_type}")
+            if not self._account_exists(account_id):
+                raise ValueError("账号不存在")
+            settings = self.settings()
+            if not settings.llm_scan_enabled or not settings.llm_use_library_scan:
+                raise InventoryScanError("库存扫描需要先在“助手设置 → AI 模型”中启用“资料库与库存扫描”")
+            if not settings.llm_base_url or not settings.llm_model:
+                raise InventoryScanError("请先配置视觉模型地址和模型名称")
+            backend, _device = self.connect_startup_backend()
+            client = self.create_llm_client(purpose=f"library_scan_{scan_type}")
+            effective_max_screens = 600 if scan_type == "support_cards" else max_screens
+            active_task = self.active_task()
+            executor = GameClickExecutor(
+                backend,
+                self.paths.screenshots_dir,
+                event_log=self.event_log,
+                task_id=active_task.task_id if active_task else "",
+                settle_seconds=min(max(0.1, settings.scan_wait_seconds * 0.25), 0.5),
+                control=control,
+            )
+            scanner = VisionInventoryScanner(
+                client,
+                max_screens=effective_max_screens,
+                settle_seconds=settings.scan_wait_seconds,
+                model_name=settings.llm_model,
+                ocr_engine=WindowsOcrEngine(),
+                ui_pack=self.ui_pack(),
+                click_executor=executor,
+                parse_attempts=settings.scan_parse_attempts,
+                page_retries=settings.scan_page_retries,
+                max_consecutive_failures=settings.scan_consecutive_failures,
+                event_log=self.event_log,
+                control=control,
+            )
+            self.event_log.write("inventory_scan.started", "库存只读扫描开始", scan_type=scan_type, account_id=account_id)
             result = scanner.scan(scan_type, account_id, backend, self.paths.screenshots_dir)
+            self.event_log.write(
+                "inventory_scan.completed",
+                "库存只读扫描完成",
+                scan_type=scan_type,
+                account_id=account_id,
+                screens=result.screens,
+                records=len(result.records),
+                stopped_reason=result.stopped_reason,
+                warnings=result.warnings[:10],
+            )
+            self._finish_scan_control(control, "completed", "扫描完成")
+            return result
+        except RunStopped as exc:
+            self._finish_scan_control(control, "stopped", str(exc))
+            self.event_log.write("inventory_scan.stopped", "库存扫描已被用户停止", scan_type=scan_type, reason=str(exc))
+            raise
+        except Exception as exc:
+            self._finish_scan_control(control, "failed", str(exc))
+            raise
         finally:
-            executor.restore_window_position()
-        self.event_log.write(
-            "inventory_scan.completed",
-            "库存只读扫描完成",
-            scan_type=scan_type,
-            account_id=account_id,
-            screens=result.screens,
-            records=len(result.records),
-            stopped_reason=result.stopped_reason,
-            warnings=result.warnings[:10],
-        )
-        return result
+            if executor is not None:
+                executor.restore_window_position()
 
     def run_automatic_support_card_scan(self, *, max_screens: int = 600):
         from uma_assistant.recognition.inventory_scanner import InventoryScanError, VisionInventoryScanner
         from uma_assistant.recognition.windows_ocr import WindowsOcrEngine
         from uma_assistant.workflows.game_navigation import GamePageNavigator, NavigationError
 
-        settings = self.settings()
-        if not settings.llm_scan_enabled or not settings.llm_use_library_scan:
-            raise InventoryScanError("库存扫描需要先在“助手设置 → AI 模型”中启用“资料库与库存扫描”")
-        if not settings.llm_base_url or not settings.llm_model:
-            raise InventoryScanError("请先配置视觉模型地址和模型名称")
-        backend, _device = self.connect_startup_backend()
-        task = self.active_task()
-        executor = GameClickExecutor(
-            backend,
-            self.paths.screenshots_dir,
-            event_log=self.event_log,
-            task_id=task.task_id if task else "",
-            settle_seconds=min(max(0.1, settings.scan_wait_seconds * 0.25), 0.5),
-        )
-        ocr_engine = WindowsOcrEngine()
-        navigator = GamePageNavigator(
-            backend,
-            executor,
-            ocr_engine,
-            self.paths.screenshots_dir,
-            ui_pack=self.ui_pack(),
-            event_log=self.event_log,
-            settle_seconds=min(max(0.3, settings.scan_wait_seconds * 0.75), 3.0),
-            max_unknown_probes=settings.scan_navigation_probes,
-            max_action_attempts=settings.scan_navigation_retries,
-        )
-        self.event_log.write(
-            "inventory_scan.automatic_started",
-            "开始自动扫描支援卡：先确认账号，再导航到支援卡一览",
-            task_id=task.task_id if task else "",
-        )
+        control = self._acquire_scan_control("support_cards")
+        executor = None
         try:
+            control.checkpoint("support_scan:start")
+            settings = self.settings()
+            if not settings.llm_scan_enabled or not settings.llm_use_library_scan:
+                raise InventoryScanError("库存扫描需要先在“助手设置 → AI 模型”中启用“资料库与库存扫描”")
+            if not settings.llm_base_url or not settings.llm_model:
+                raise InventoryScanError("请先配置视觉模型地址和模型名称")
+            backend, _device = self.connect_startup_backend()
+            task = self.active_task()
+            executor = GameClickExecutor(
+                backend,
+                self.paths.screenshots_dir,
+                event_log=self.event_log,
+                task_id=task.task_id if task else "",
+                settle_seconds=min(max(0.1, settings.scan_wait_seconds * 0.25), 0.5),
+                control=control,
+            )
+            ocr_engine = WindowsOcrEngine()
+            navigator = GamePageNavigator(
+                backend,
+                executor,
+                ocr_engine,
+                self.paths.screenshots_dir,
+                ui_pack=self.ui_pack(),
+                event_log=self.event_log,
+                settle_seconds=min(max(0.3, settings.scan_wait_seconds * 0.75), 3.0),
+                max_unknown_probes=settings.scan_navigation_probes,
+                max_action_attempts=settings.scan_navigation_retries,
+                control=control,
+            )
+            self.event_log.write(
+                "inventory_scan.automatic_started",
+                "开始自动扫描支援卡：先确认账号，再导航到支援卡一览",
+                task_id=task.task_id if task else "",
+            )
             try:
                 profile_page = navigator.goto_profile()
             except NavigationError as exc:
                 raise InventoryScanError(f"无法自动进入游戏个人资料页：{exc}") from exc
+            control.checkpoint("support_scan:profile_read")
             reader = self.account_profile_reader()
             read = reader.read(profile_page.image_path)
             for attempt in range(2):
                 if read.page == "profile" and read.trainer_id and read.trainer_name:
                     break
                 time.sleep(0.7)
+                control.checkpoint("support_scan:retry_profile_read")
                 try:
                     profile_page = navigator.goto_profile()
                 except NavigationError as exc:
@@ -760,6 +949,7 @@ class AppService:
                 "已进入支援卡一览，开始逐张读取详情",
                 account_id=account_id,
             )
+            control.checkpoint("support_scan:scan_details")
             client = self.create_llm_client(purpose="library_scan_support_cards")
             scanner = VisionInventoryScanner(
                 client,
@@ -773,6 +963,7 @@ class AppService:
                 page_retries=settings.scan_page_retries,
                 max_consecutive_failures=settings.scan_consecutive_failures,
                 event_log=self.event_log,
+                control=control,
             )
             result = scanner.scan("support_cards", account_id, backend, self.paths.screenshots_dir)
             self.event_log.write(
@@ -785,9 +976,18 @@ class AppService:
                 stopped_reason=result.stopped_reason,
                 warnings=result.warnings[:10],
             )
+            self._finish_scan_control(control, "completed", "支援卡扫描完成")
             return result
+        except RunStopped as exc:
+            self._finish_scan_control(control, "stopped", str(exc))
+            self.event_log.write("inventory_scan.stopped", "支援卡扫描已被用户停止", reason=str(exc))
+            raise
+        except Exception as exc:
+            self._finish_scan_control(control, "failed", str(exc))
+            raise
         finally:
-            executor.restore_window_position()
+            if executor is not None:
+                executor.restore_window_position()
 
     def import_inventory_scan(self, result, *, confirm: bool = False) -> dict[str, Any]:
         if not confirm:

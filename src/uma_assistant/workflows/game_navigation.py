@@ -57,6 +57,7 @@ class GamePageNavigator:
         max_steps: int = 30,
         observer: Callable[[], ObservedPage] | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        control=None,
     ) -> None:
         self.backend = backend
         self.click_executor = click_executor
@@ -71,9 +72,12 @@ class GamePageNavigator:
         self.max_steps = max(1, int(max_steps))
         self.observer = observer
         self.sleep = sleep
+        self.control = control
         self._capture_index = 0
 
     def observe(self) -> ObservedPage:
+        if self.control is not None:
+            self.control.checkpoint("navigation:observe")
         if self.observer is not None:
             return self.observer()
         self._capture_index += 1
@@ -105,6 +109,8 @@ class GamePageNavigator:
         return NormalizedPoint(*action.fallback)
 
     def _click(self, action: NavigationClick, current_page: str) -> None:
+        if self.control is not None:
+            self.control.checkpoint(f"navigation:click:{action.action_id}")
         self.click_executor.click(
             self._point(action),
             action_id=action.action_id,
@@ -113,6 +119,8 @@ class GamePageNavigator:
         )
         if self.settle_seconds > 0:
             self.sleep(self.settle_seconds)
+        if self.control is not None:
+            self.control.checkpoint(f"navigation:after:{action.action_id}")
 
     def _run(self, target_page: str, planner: Callable[[str], NavigationClick | None]) -> ObservedPage:
         attempts: dict[tuple[str, str], int] = defaultdict(int)
@@ -130,6 +138,8 @@ class GamePageNavigator:
                         f"连续 {self.max_unknown_probes} 次无法识别当前游戏页面；最后截图：{observed.image_path}"
                     )
                 self.sleep(self.observe_interval_seconds)
+                if self.control is not None:
+                    self.control.checkpoint("navigation:retry_observe")
                 continue
             unknown_probes = 0
             action = planner(observed.page)

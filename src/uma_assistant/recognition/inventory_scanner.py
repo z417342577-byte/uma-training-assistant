@@ -11,6 +11,7 @@ from typing import Any
 from uma_assistant.devices.base import NormalizedPoint
 from uma_assistant.recognition.uma_pages import classify_uma_page, compact_ocr_text, is_support_detail_text, normalize_ocr_marks
 from uma_assistant.runtime.screenshots import crop_rgb_png, save_bgra_png
+from uma_assistant.runtime.control import RunStopped
 
 
 SCAN_SPECS: dict[str, dict[str, Any]] = {
@@ -77,6 +78,7 @@ class VisionInventoryScanner:
         page_retries: int = 3,
         max_consecutive_failures: int = 3,
         event_log=None,
+        control=None,
     ) -> None:
         self.llm_client = llm_client
         self.max_screens = max(1, int(max_screens))
@@ -90,10 +92,15 @@ class VisionInventoryScanner:
         self.page_retries = max(1, int(page_retries))
         self.max_consecutive_failures = max(1, int(max_consecutive_failures))
         self.event_log = event_log
+        self.control = control
 
     def _event(self, kind: str, message: str, **details) -> None:
         if self.event_log is not None:
             self.event_log.write(kind, message, **details)
+
+    def _checkpoint(self, name: str) -> None:
+        if self.control is not None:
+            self.control.checkpoint(name)
 
     def _point(self, name: str, default: tuple[float, float]) -> NormalizedPoint:
         if self.ui_pack is not None:
@@ -252,6 +259,7 @@ class VisionInventoryScanner:
         return "hall" in value or "殿堂" in value
 
     def scan(self, scan_type: str, account_id: str, backend, screenshots_dir: str | Path) -> InventoryScanResult:
+        self._checkpoint("scan:start")
         if scan_type not in SCAN_SPECS:
             raise ValueError(f"不支持的库存扫描类型：{scan_type}")
         if scan_type == "support_cards":
@@ -263,6 +271,7 @@ class VisionInventoryScanner:
         system_prompt, user_prompt = self._prompt(scan_type)
         directory = Path(screenshots_dir)
         for screen_index in range(self.max_screens):
+            self._checkpoint(f"scan:screen:{screen_index + 1}")
             captured = backend.capture_game_viewport()
             screenshot = save_bgra_png(directory / f"scan-{scan_type}-{screen_index + 1:03d}.png", captured)
             result.screenshots.append(str(screenshot))
@@ -278,6 +287,7 @@ class VisionInventoryScanner:
                 data = self.llm_client.complete_json(model_image, system_prompt=system_prompt, user_prompt=user_prompt)
             except Exception as exc:
                 raise InventoryScanError(f"第 {screen_index + 1} 屏视觉模型解析失败：{exc}") from exc
+            self._checkpoint(f"scan:after_llm:{screen_index + 1}")
             page_type = str(data.get("page_type", "unknown")).strip()
             if not self._page_matches(scan_type, page_type):
                 if screen_index == 0:
@@ -314,6 +324,7 @@ class VisionInventoryScanner:
             if screen_index + 1 >= self.max_screens:
                 result.stopped_reason = "max_screens"
                 break
+            self._checkpoint(f"scan:before_scroll:{screen_index + 1}")
             backend.scroll(NormalizedPoint(0.50, 0.65), "down", amount=3)
             time.sleep(self.settle_seconds)
         if not result.stopped_reason:
@@ -401,6 +412,7 @@ class VisionInventoryScanner:
         system_prompt: str,
         user_prompt: str,
     ) -> tuple[dict[str, Any] | None, bool, str, Path]:
+        self._checkpoint(f"support_detail:capture:{index + 1}")
         captured = backend.capture_game_viewport()
         screenshot = save_bgra_png(directory / f"scan-support-detail-{index + 1:04d}.png", captured)
         crop = crop_rgb_png(
@@ -413,6 +425,7 @@ class VisionInventoryScanner:
         ocr_is_detail = classify_uma_page(ocr_text) == "support_card_detail" or is_support_detail_text(normalized_ocr)
         last_error = "模型没有返回可用的支援卡对象"
         for attempt in range(self.parse_attempts):
+            self._checkpoint(f"support_detail:llm:{index + 1}:{attempt + 1}")
             retry_note = ""
             if attempt:
                 retry_note = "\n上一次回复未通过结构校验；请重新读取当前图片，只返回规定的 JSON 对象，support_card 必须是对象。"
@@ -428,6 +441,8 @@ class VisionInventoryScanner:
                     attempts=1,
                 )
             except Exception as exc:
+                if isinstance(exc, RunStopped):
+                    raise
                 last_error = str(exc)
                 self._event(
                     "inventory_scan.parse_retry",
@@ -439,6 +454,7 @@ class VisionInventoryScanner:
                 if attempt + 1 < self.parse_attempts:
                     time.sleep(min(0.6 * (attempt + 1), 2.0))
                 continue
+            self._checkpoint(f"support_detail:after_llm:{index + 1}:{attempt + 1}")
             page_type = str(data.get("page_type", "unknown")).strip().casefold()
             model_is_detail = "detail" in page_type or "詳細" in page_type or "详情" in page_type
             if not ocr_is_detail and not model_is_detail:
@@ -486,6 +502,7 @@ class VisionInventoryScanner:
         consecutive_failures = 0
         try:
             for open_attempt in range(self.page_retries):
+                self._checkpoint(f"support_detail:open:{open_attempt + 1}")
                 self._click(
                     backend,
                     "support_list.first_card",
@@ -519,6 +536,7 @@ class VisionInventoryScanner:
                 return self._finish_scan_result(result)
 
             for index in range(self.max_screens):
+                self._checkpoint(f"support_detail:card:{index + 1}")
                 if current_entry is not None:
                     identity = self._identity("support_cards", current_entry)
                     if identity in seen:
@@ -551,6 +569,7 @@ class VisionInventoryScanner:
                     "support_card_detail",
                 )
                 time.sleep(self.settle_seconds)
+                self._checkpoint(f"support_detail:next:{index + 1}")
                 entry, is_detail, error, screenshot = self._analyze_support_detail(
                     backend, directory, index + 1, system_prompt, user_prompt
                 )
@@ -563,7 +582,7 @@ class VisionInventoryScanner:
                 current_entry = entry
                 current_error = error
         finally:
-            if opened:
+            if opened and not (self.control is not None and self.control.stop_requested):
                 try:
                     self._click(
                         backend,
@@ -573,6 +592,8 @@ class VisionInventoryScanner:
                         "support_card_detail",
                     )
                     time.sleep(min(self.settle_seconds, 0.8))
+                except RunStopped:
+                    raise
                 except Exception as exc:
                     result.warnings.append(f"关闭支援卡详情页失败：{exc}")
         if not result.stopped_reason:

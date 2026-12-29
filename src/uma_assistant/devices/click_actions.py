@@ -10,6 +10,7 @@ from pathlib import Path
 
 from uma_assistant.devices.base import DeviceBackend, DeviceBackendError, NormalizedPoint, UnsupportedCapabilityError
 from uma_assistant.runtime.event_log import EventLog
+from uma_assistant.runtime.control import ExecutionControl
 from uma_assistant.runtime.screenshots import save_bgra_png
 
 
@@ -46,11 +47,13 @@ class GameClickExecutor:
         task_id: str = "",
         settle_seconds: float = 0.25,
         min_interval_ms: int | None = None,
+        control: ExecutionControl | None = None,
     ) -> None:
         self.backend = backend
         self.screenshots_dir = Path(screenshots_dir)
         self.event_log = event_log
         self.task_id = task_id
+        self.control = control
         self.settle_seconds = max(0.0, float(settle_seconds))
         configured_interval = backend.capabilities.min_action_interval_ms if min_interval_ms is None else min_interval_ms
         self.min_interval_seconds = max(0, int(configured_interval)) / 1000.0
@@ -119,6 +122,8 @@ class GameClickExecutor:
 
         normalized = point.clamped()
         action_name = self._safe_action_id(action_id)
+        if self.control is not None:
+            self.control.checkpoint(f"click:{action_name}")
         started = time.perf_counter()
         started_at = datetime.now(timezone.utc).isoformat()
         with self._lock:

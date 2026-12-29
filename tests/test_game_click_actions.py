@@ -14,6 +14,7 @@ from uma_assistant.devices import win32
 from uma_assistant.domain.enums import DeviceKind
 from uma_assistant.domain.models import DeviceDescriptor
 from uma_assistant.runtime.event_log import EventLog
+from uma_assistant.runtime.control import ExecutionControl, RunStopped
 
 
 class FakeClickBackend:
@@ -77,6 +78,21 @@ class GameClickExecutorTests(unittest.TestCase):
             executor.click(NormalizedPoint(0.5, 0.5), action_id="task.fail")
         kinds = [item["kind"] for item in self.log.tail()]
         self.assertEqual(kinds, ["game_click.started", "game_click.failed"])
+
+    def test_stopped_control_blocks_click_before_cursor_action(self) -> None:
+        backend = FakeClickBackend()
+        control = ExecutionControl("scan:test")
+        control.request_stop("stop now")
+        executor = GameClickExecutor(
+            backend,
+            self.root / "screens",
+            event_log=self.log,
+            settle_seconds=0,
+            control=control,
+        )
+        with self.assertRaises(RunStopped):
+            executor.click(NormalizedPoint(0.5, 0.5), action_id="blocked.click")
+        self.assertEqual(backend.taps, [])
 
     def test_window_alignment_places_target_client_pixel_under_stationary_cursor(self) -> None:
         position = SteamBackend.aligned_window_position(

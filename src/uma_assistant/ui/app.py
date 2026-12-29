@@ -33,6 +33,7 @@ from uma_assistant.domain.models import (
 )
 from uma_assistant.service import AppService
 from uma_assistant.runtime.screenshots import save_bgra_bmp, save_bgra_png
+from uma_assistant.runtime.control import RunStopped
 from uma_assistant.ui.theme import COLORS, configure_styles
 from uma_assistant.version import APP_NAME, VERSION
 from uma_assistant.workflows.account_identification import AccountIdentificationWorkflow, account_identification_steps
@@ -1002,6 +1003,11 @@ class FormationPage(BasePage):
             messagebox.showwarning("模型未配置", "请先在“助手设置 → AI 模型”填写兼容地址和视觉模型名称。", parent=self)
             self.app.show_page("settings")
             return
+        try:
+            self.service.begin_scan_control(scan_type)
+        except Exception as exc:
+            messagebox.showwarning("无法开始扫描", str(exc), parent=self)
+            return
         self.scan_in_progress = True
         self.scan_status_label.configure(
             text="扫描中… 自动确认账号并导航" if scan_type == "support_cards" else "扫描中… 只读模式"
@@ -1028,6 +1034,11 @@ class FormationPage(BasePage):
             self.after(200, self._poll_scan_result)
             return
         self.scan_in_progress = False
+        if isinstance(error, RunStopped):
+            self.scan_status_label.configure(text="扫描已停止")
+            messagebox.showinfo("扫描已停止", "已停止扫描，当前游戏画面已保留。", parent=self)
+            self.app.show_page("runtime")
+            return
         if error is not None:
             self.scan_status_label.configure(text="扫描失败")
             self.service.event_log.write("inventory_scan.failed", "库存扫描失败", error=str(error))
@@ -1310,6 +1321,16 @@ class RuntimePage(BasePage):
         self.current_title.pack(anchor="w", padx=20, pady=(16, 4))
         self.current_subtitle = tk.Label(self.current_card, text="可在“多轮任务”中保存并开始执行。", bg=COLORS["surface"], fg=COLORS["muted"], font=("Microsoft YaHei UI", 10))
         self.current_subtitle.pack(anchor="w", padx=20, pady=(0, 16))
+        operation_bar = tk.Frame(self.current_card, bg=COLORS["surface"])
+        operation_bar.pack(fill="x", padx=20, pady=(0, 14))
+        self.operation_status = ttk.Label(operation_bar, text="当前无运行中的操作", style="Card.TLabel")
+        self.operation_status.pack(side="left")
+        self.operation_stop_button = ttk.Button(operation_bar, text="停止", style="Danger.TButton", command=self._stop_operation)
+        self.operation_stop_button.pack(side="right")
+        self.operation_resume_button = ttk.Button(operation_bar, text="继续", command=self._resume_operation)
+        self.operation_resume_button.pack(side="right", padx=6)
+        self.operation_pause_button = ttk.Button(operation_bar, text="暂停", command=self._pause_operation)
+        self.operation_pause_button.pack(side="right")
         body = tk.Frame(self, bg=COLORS["background"])
         body.pack(fill="both", expand=True, pady=(14, 0))
         left = tk.Frame(body, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1, width=430)
@@ -1354,11 +1375,23 @@ class RuntimePage(BasePage):
         self.recent_text = tk.Text(recent_card, relief="flat", bg=COLORS["surface"], fg=COLORS["text"], height=7, wrap="word", font=("Microsoft YaHei UI", 10))
         self.recent_text.pack(fill="both", expand=True, padx=16, pady=(0, 14))
         self.recent_text.configure(state="disabled")
+        self._last_operation_state = ""
+        self._refresh_operation_controls()
+        self.after(500, self._poll_runtime_control)
 
     def refresh(self) -> None:
         task = self.service.active_task()
+        snapshot = self.service.current_operation_snapshot()
+        active_operation = snapshot if snapshot and snapshot.get("state") not in {"stopped", "completed", "failed"} else None
         current_account = self.service.current_account()
-        if task is None:
+        if active_operation and active_operation.get("kind") == "scan":
+            name = active_operation.get("name", "").removeprefix("scan:")
+            labels = {"support_cards": "支援卡", "characters": "马娘卡", "hall_of_fame": "殿堂马娘"}
+            self.current_title.configure(text=f"扫描任务 · {labels.get(name, name)}")
+            state_text = {"running": "运行中", "paused": "已暂停", "stopping": "停止中"}.get(active_operation.get("state"), "")
+            self.current_subtitle.configure(text=f"扫描状态：{state_text}。可在下方统一控制暂停、继续或停止。")
+            self.task_summary.configure(text=f"当前操作：扫描 · {labels.get(name, name)}\n账号：{current_account['display_name'] if current_account else '尚未确定'}")
+        elif task is None:
             self.current_title.configure(text="当前无运行中的任务")
             if current_account:
                 self.current_subtitle.configure(text="账号扫描可独立运行，不依赖育成任务；登记后可直接用于编成和库存扫描。")
@@ -1370,7 +1403,11 @@ class RuntimePage(BasePage):
             account = next((item for item in self.service.accounts.list() if item["account_id"] == task.account_id), None)
             title = f"任务 · {task.task_id[-6:]} · " + ("已绑定账号" if account else "等待识别账号")
             self.current_title.configure(text=title)
-            self.current_subtitle.configure(text="任务已进入运行准备阶段；可扫描当前账号并绑定到任务。")
+            if active_operation and active_operation.get("kind") == "task":
+                state_text = {"running": "运行中", "paused": "已暂停", "stopping": "停止中"}.get(active_operation.get("state"), "")
+                self.current_subtitle.configure(text=f"育成任务状态：{state_text}。可在下方统一控制暂停、继续或停止。")
+            else:
+                self.current_subtitle.configure(text="任务已进入运行准备阶段；可扫描当前账号并绑定到任务。")
             shown = account or current_account
             account_line = f"账号：{shown['display_name']} · ID {shown.get('trainer_id') or '—'}" if shown else "账号：待通过训练员 ID 与昵称识别"
             if account is None and current_account:
@@ -1384,6 +1421,73 @@ class RuntimePage(BasePage):
         else:
             self.recent_text.insert("end", "暂无已完成或待恢复的运行记录。\n")
         self.recent_text.configure(state="disabled")
+        self._refresh_operation_controls(snapshot)
+
+    def _refresh_operation_controls(self, snapshot: dict | None = None) -> None:
+        snapshot = snapshot if snapshot is not None else self.service.current_operation_snapshot()
+        self._last_operation_state = snapshot.get("state", "") if snapshot else ""
+        active = bool(snapshot and snapshot.get("state") not in {"stopped", "completed", "failed"})
+        state = snapshot.get("state", "") if snapshot else ""
+        kind_label = {"scan": "扫描", "task": "育成"}.get(snapshot.get("kind", ""), "操作") if snapshot else ""
+        state_label = {
+            "running": "运行中",
+            "paused": "已暂停",
+            "stopping": "停止中",
+            "stopped": "已停止",
+            "completed": "已完成",
+            "failed": "失败",
+        }.get(state, "")
+        if active:
+            elapsed = float(snapshot.get("elapsed_seconds", 0) or 0)
+            paused = float(snapshot.get("paused_seconds", 0) or 0)
+            suffix = f" · 已运行 {elapsed:.1f}s" + (f" · 暂停 {paused:.1f}s" if paused > 0 else "")
+            self.operation_status.configure(text=f"当前{kind_label}：{state_label}{suffix}")
+        elif snapshot:
+            self.operation_status.configure(text=f"最近{kind_label}：{state_label}")
+        else:
+            self.operation_status.configure(text="当前无运行中的操作")
+        self.operation_pause_button.configure(state="normal" if active and state == "running" else "disabled")
+        self.operation_resume_button.configure(state="normal" if active and state == "paused" else "disabled")
+        self.operation_stop_button.configure(state="normal" if active and state in {"running", "paused"} else "disabled")
+
+    def _poll_runtime_control(self) -> None:
+        try:
+            snapshot = self.service.current_operation_snapshot()
+            state_key = (
+                (snapshot.get("name"), snapshot.get("state"), snapshot.get("reason"), snapshot.get("updated_at"))
+                if snapshot
+                else None
+            )
+            if state_key != getattr(self, "_last_operation_payload", ""):
+                self._last_operation_payload = state_key
+                self.refresh()
+            else:
+                self._refresh_operation_controls(snapshot)
+        except Exception:
+            pass
+        self.after(500, self._poll_runtime_control)
+
+    def _pause_operation(self) -> None:
+        try:
+            self.service.pause_current_operation()
+        except Exception as exc:
+            messagebox.showwarning("无法暂停", str(exc), parent=self)
+        self._refresh_operation_controls()
+
+    def _resume_operation(self) -> None:
+        try:
+            self.service.resume_current_operation()
+        except Exception as exc:
+            messagebox.showwarning("无法继续", str(exc), parent=self)
+        self._refresh_operation_controls()
+
+    def _stop_operation(self) -> None:
+        try:
+            self.service.stop_current_operation()
+        except Exception as exc:
+            messagebox.showwarning("无法停止", str(exc), parent=self)
+        self._refresh_operation_controls()
+        self.after(300, self.refresh)
 
     def _refresh_screen(self) -> None:
         try:
