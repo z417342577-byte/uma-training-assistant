@@ -81,6 +81,7 @@ class VisionLlmClient:
         timeout_seconds: int = 60,
         api_key: str | None = None,
         usage_callback: Callable[[dict[str, Any]], None] | None = None,
+        trace_callback: Callable[[dict[str, Any]], None] | None = None,
         purpose: str = "scan",
         provider: str = "openai_compatible",
     ) -> None:
@@ -90,6 +91,7 @@ class VisionLlmClient:
         self.timeout_seconds = max(10, int(timeout_seconds))
         self.api_key = api_key.strip() if api_key else ""
         self.usage_callback = usage_callback
+        self.trace_callback = trace_callback
         self.purpose = purpose
         self.provider = provider
 
@@ -116,6 +118,37 @@ class VisionLlmClient:
                     "total_tokens": max(0, total),
                     "success": success,
                     "error": error,
+                }
+            )
+        except Exception:
+            pass
+
+    def _record_trace(
+        self,
+        *,
+        attempt: int,
+        total_attempts: int,
+        success: bool,
+        response_snippet: str = "",
+        error: str = "",
+        usage: dict[str, Any] | None = None,
+    ) -> None:
+        if self.trace_callback is None:
+            return
+        usage = usage or {}
+        try:
+            self.trace_callback(
+                {
+                    "provider": self.provider,
+                    "model": self.model,
+                    "purpose": self.purpose,
+                    "attempt": attempt + 1,
+                    "total_attempts": total_attempts,
+                    "success": success,
+                    "response_snippet": re.sub(r"\s+", " ", response_snippet)[:500],
+                    "error": error[:500],
+                    "prompt_tokens": int(usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0),
+                    "completion_tokens": int(usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0),
                 }
             )
         except Exception:
@@ -186,6 +219,7 @@ class VisionLlmClient:
                     except Exception as retry_exc:
                         last_error = f"视觉大模型请求失败：{retry_exc}"
                         self._record_usage({}, success=False, error=last_error)
+                        self._record_trace(attempt=attempt, total_attempts=total_attempts, success=False, error=last_error)
                         if attempt + 1 < total_attempts:
                             time.sleep(0.6 * (attempt + 1))
                             continue
@@ -193,6 +227,13 @@ class VisionLlmClient:
                 else:
                     last_error = f"视觉大模型请求失败：HTTP {exc.code} {detail}".strip()
                     self._record_usage({}, success=False, error=last_error)
+                    self._record_trace(
+                        attempt=attempt,
+                        total_attempts=total_attempts,
+                        success=False,
+                        response_snippet=detail,
+                        error=last_error,
+                    )
                     if exc.code in {408, 409, 425, 429} or exc.code >= 500:
                         if attempt + 1 < total_attempts:
                             time.sleep(0.6 * (attempt + 1))
@@ -201,6 +242,7 @@ class VisionLlmClient:
             except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
                 last_error = f"视觉大模型请求失败：{exc}"
                 self._record_usage({}, success=False, error=last_error)
+                self._record_trace(attempt=attempt, total_attempts=total_attempts, success=False, error=last_error)
                 if attempt + 1 < total_attempts:
                     time.sleep(0.6 * (attempt + 1))
                     continue
@@ -213,6 +255,13 @@ class VisionLlmClient:
             except (KeyError, IndexError, TypeError) as exc:
                 last_error = "视觉大模型响应缺少 message.content"
                 self._record_usage(usage, success=False, error=last_error)
+                self._record_trace(
+                    attempt=attempt,
+                    total_attempts=total_attempts,
+                    success=False,
+                    error=last_error,
+                    usage=usage,
+                )
                 if attempt + 1 < total_attempts:
                     time.sleep(0.6 * (attempt + 1))
                     continue
@@ -226,6 +275,13 @@ class VisionLlmClient:
                 if not isinstance(content, str):
                     last_error = "视觉大模型返回内容不是文本或 JSON 对象"
                     self._record_usage(usage, success=False, error=last_error)
+                    self._record_trace(
+                        attempt=attempt,
+                        total_attempts=total_attempts,
+                        success=False,
+                        error=last_error,
+                        usage=usage,
+                    )
                     if attempt + 1 < total_attempts:
                         time.sleep(0.6 * (attempt + 1))
                         continue
@@ -234,10 +290,25 @@ class VisionLlmClient:
                 value = extract_json_object(text)
             if value is not None:
                 self._record_usage(usage, success=True)
+                self._record_trace(
+                    attempt=attempt,
+                    total_attempts=total_attempts,
+                    success=True,
+                    response_snippet=text,
+                    usage=usage,
+                )
                 return value
             snippet = re.sub(r"\s+", " ", text)[:220]
             last_error = f"视觉大模型没有返回 JSON 对象；原始响应片段：{snippet or '（空）'}"
             self._record_usage(usage, success=False, error=last_error)
+            self._record_trace(
+                attempt=attempt,
+                total_attempts=total_attempts,
+                success=False,
+                response_snippet=text,
+                error=last_error,
+                usage=usage,
+            )
             if attempt + 1 < total_attempts:
                 time.sleep(0.6 * (attempt + 1))
         raise LlmError(last_error)

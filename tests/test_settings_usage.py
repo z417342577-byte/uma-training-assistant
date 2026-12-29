@@ -42,6 +42,12 @@ class SettingsAndUsageTests(unittest.TestCase):
             llm_use_library_scan=True,
             llm_use_account_identify=False,
             active_task_id="task_active",
+            scan_parse_attempts=4,
+            scan_page_retries=5,
+            scan_consecutive_failures=2,
+            scan_navigation_probes=8,
+            scan_navigation_retries=4,
+            scan_wait_seconds=1.7,
         )
         self.service.save_settings(settings)
         loaded = self.service.settings()
@@ -49,6 +55,12 @@ class SettingsAndUsageTests(unittest.TestCase):
         self.assertEqual(loaded.llm_model, "deepseek-vision")
         self.assertFalse(loaded.llm_use_account_identify)
         self.assertEqual(loaded.active_task_id, "task_active")
+        self.assertEqual(loaded.scan_parse_attempts, 4)
+        self.assertEqual(loaded.scan_page_retries, 5)
+        self.assertEqual(loaded.scan_consecutive_failures, 2)
+        self.assertEqual(loaded.scan_navigation_probes, 8)
+        self.assertEqual(loaded.scan_navigation_retries, 4)
+        self.assertAlmostEqual(loaded.scan_wait_seconds, 1.7)
 
     @unittest.skipUnless(os.name == "nt", "DPAPI is Windows-only")
     def test_api_key_is_dpapi_encrypted_and_round_trips(self) -> None:

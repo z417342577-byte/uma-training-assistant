@@ -38,8 +38,19 @@ def classify_uma_page(raw_text: str) -> str:
         return "profile"
     if is_support_detail_text(text) or "解放結晶交換" in text or "解放結贔交換" in text:
         return "support_card_detail"
-    if ("持数" in text or "所持数" in text) and ("絞" in text or "ソート" in text) and _has_support_card_mark(text):
+    if "表示設定" in text and any(mark in text for mark in ("絞り込み", "ソート", "因子")):
+        return "display_settings"
+    if "消費アイテム" in text and any(mark in text for mark in ("持ち物/変換", "強化アイテム", "タフネス")):
+        return "items"
+    has_count = "持数" in text or "所持数" in text
+    has_sort = any(mark in text for mark in ("絞", "ソート", "レアリティ", "疑順", "降順"))
+    if _has_support_card_mark(text) and (
+        (has_count and has_sort)
+        or (any(mark in text for mark in ("レアリティ", "疑順", "降順")) and ("ー覧" in text or "一覧" in text))
+    ):
         return "support_card_list"
+    if "育成ウマ" in text and any(mark in text for mark in ("才能開花", "覚醒", "ピース保管室", "一覧・解放", "一覧・解")):
+        return "training_uma_menu"
     if _has_support_card_mark(text) and any(mark in text for mark in ("継承専用", "殿堂入り", "育成ウマ娘")):
         return "training_menu"
     if "殿堂入りウマ娘" in text and ("チーム編成" in text or "特別移籍" in text):

@@ -32,6 +32,16 @@ class UmaPageClassifierTests(unittest.TestCase):
         self.assertEqual(classify_uma_page("ウマ娘名鑑 1コマ 全国興行 強化編成"), "home_menu")
         self.assertEqual(classify_uma_page("サホートカード 継承専用ウマ娘 育成ウマ娘"), "training_menu")
         self.assertEqual(classify_uma_page("サホートカード 強編成 保管室 一覧"), "support_menu")
+        self.assertEqual(classify_uma_page("表示設定 絞り込み ソート 因子"), "display_settings")
+        self.assertEqual(classify_uma_page("持ち物/変換 消費アイテム タフネス30"), "items")
+        self.assertEqual(
+            classify_uma_page("サポートカードー覧 レアリティー 疑順"),
+            "support_card_list",
+        )
+        self.assertEqual(
+            classify_uma_page("育成ウマ娘 才能開花 覚醒 ピース保管室 一覧・解放"),
+            "training_uma_menu",
+        )
 
 
 class GamePageNavigatorTests(unittest.TestCase):

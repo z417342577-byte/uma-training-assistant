@@ -168,6 +168,12 @@ class AssistantSettings:
     llm_use_library_scan: bool = True
     llm_use_account_identify: bool = True
     llm_use_error_analysis: bool = False
+    scan_parse_attempts: int = 3
+    scan_page_retries: int = 3
+    scan_consecutive_failures: int = 3
+    scan_navigation_probes: int = 6
+    scan_navigation_retries: int = 3
+    scan_wait_seconds: float = 1.2
 
 
 @dataclass(slots=True)

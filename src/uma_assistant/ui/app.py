@@ -1667,6 +1667,9 @@ class LogPage(BasePage):
         ttk.Button(buttons, text="刷新", style="Accent.TButton", command=self.refresh).pack(side="left")
         ttk.Button(buttons, text="打开数据目录", command=self._open_data_dir).pack(side="left", padx=8)
         ttk.Button(buttons, text="恢复运行时升级", command=self._recover_runtime).pack(side="left")
+        ttk.Button(buttons, text="导出诊断包", command=self._export_diagnostics).pack(side="left", padx=8)
+        ttk.Button(buttons, text="离线页面回放", command=self._replay_pages).pack(side="left")
+        ttk.Button(buttons, text="离线详情识别", command=self._replay_support_details).pack(side="left", padx=8)
         self.text = tk.Text(self, relief="flat", bg="white", font=("Consolas", 10), wrap="word")
         self.text.pack(fill="both", expand=True)
 
@@ -1695,6 +1698,54 @@ class LogPage(BasePage):
         messagebox.showinfo("恢复完成", f"运行时状态：{result}", parent=self)
         self.refresh()
 
+    def _export_diagnostics(self) -> None:
+        try:
+            path = self.service.export_diagnostic_bundle()
+        except Exception as exc:
+            messagebox.showerror("导出诊断包失败", str(exc), parent=self)
+            return
+        messagebox.showinfo("诊断包已导出", f"已生成脱敏诊断包：\n{path}", parent=self)
+        self.refresh()
+
+    def _replay_pages(self) -> None:
+        directory = filedialog.askdirectory(title="选择离线回放截图目录", parent=self)
+        if not directory:
+            return
+        try:
+            report, output = self.service.replay_page_directory(directory)
+        except Exception as exc:
+            messagebox.showerror("离线页面回放失败", str(exc), parent=self)
+            return
+        counts = "，".join(f"{key} {value}" for key, value in report.get("counts", {}).items()) or "无"
+        messagebox.showinfo(
+            "离线页面回放完成",
+            f"处理 {len(report.get('frames', []))} 张截图\n页面统计：{counts}\n报告：{output}",
+            parent=self,
+        )
+        self.refresh()
+
+    def _replay_support_details(self) -> None:
+        directory = filedialog.askdirectory(title="选择支援卡详情截图或诊断包解压目录", parent=self)
+        if not directory:
+            return
+        if not messagebox.askyesno(
+            "离线详情识别",
+            "将调用当前配置的视觉模型重新识别目录中的截图，不连接或点击游戏。是否继续？",
+            parent=self,
+        ):
+            return
+        try:
+            report, output = self.service.replay_support_detail_directory(directory)
+        except Exception as exc:
+            messagebox.showerror("离线详情识别失败", str(exc), parent=self)
+            return
+        messagebox.showinfo(
+            "离线详情识别完成",
+            f"处理 {report.get('frames', 0)} 张截图\n成功 {report.get('parsed', 0)} 条，失败 {report.get('failed', 0)} 条\n报告：{output}",
+            parent=self,
+        )
+        self.refresh()
+
 
 class SettingsPage(BasePage):
     PROVIDERS = [
@@ -1714,6 +1765,8 @@ class SettingsPage(BasePage):
             for key in (
                 "backend", "device", "interval", "wait", "shots", "logs",
                 "llm_base_url", "llm_model", "llm_api_key_env", "llm_timeout", "api_key_input",
+                "scan_parse_attempts", "scan_page_retries", "scan_consecutive_failures",
+                "scan_navigation_probes", "scan_navigation_retries", "scan_wait_seconds",
             )
         }
         self.auto_reconnect = tk.BooleanVar(value=True)
@@ -1800,6 +1853,24 @@ class SettingsPage(BasePage):
         ]
         for text, variable in checks:
             ttk.Checkbutton(card, text=text, variable=variable).pack(anchor="w", padx=18, pady=3)
+        ttk.Label(card, text="扫描稳定性", style="Section.TLabel").pack(anchor="w", padx=18, pady=(12, 4))
+        stability = tk.Frame(card, bg=COLORS["surface"])
+        stability.pack(fill="x", padx=18, pady=(0, 6))
+        stability_fields = [
+            ("单卡解析重试", "scan_parse_attempts"),
+            ("页面点击重试", "scan_page_retries"),
+            ("连续失败停止", "scan_consecutive_failures"),
+            ("页面识别探测", "scan_navigation_probes"),
+            ("导航点击重试", "scan_navigation_retries"),
+            ("扫描等待秒", "scan_wait_seconds"),
+        ]
+        for index, (label, key) in enumerate(stability_fields):
+            column = (index % 3) * 2
+            row = index // 3
+            ttk.Label(stability, text=label, style="Card.TLabel").grid(row=row, column=column, sticky="w", pady=4)
+            ttk.Entry(stability, textvariable=self.vars[key], width=7).grid(
+                row=row, column=column + 1, sticky="w", padx=(6, 18), pady=4
+            )
         actions = tk.Frame(card, bg=COLORS["surface"])
         actions.pack(fill="x", padx=18, pady=(14, 18))
         ttk.Button(actions, text="保存 AI 设置", style="Accent.TButton", command=lambda: self._save_settings("ai")).pack(side="left")
@@ -1860,6 +1931,12 @@ class SettingsPage(BasePage):
         self.vars["llm_base_url"].set(settings.llm_base_url)
         self.vars["llm_api_key_env"].set(settings.llm_api_key_env)
         self.vars["llm_timeout"].set(str(settings.llm_timeout_seconds))
+        self.vars["scan_parse_attempts"].set(str(settings.scan_parse_attempts))
+        self.vars["scan_page_retries"].set(str(settings.scan_page_retries))
+        self.vars["scan_consecutive_failures"].set(str(settings.scan_consecutive_failures))
+        self.vars["scan_navigation_probes"].set(str(settings.scan_navigation_probes))
+        self.vars["scan_navigation_retries"].set(str(settings.scan_navigation_retries))
+        self.vars["scan_wait_seconds"].set(str(settings.scan_wait_seconds))
         self.vars["api_key_input"].set("")
         self.auto_reconnect.set(settings.auto_reconnect)
         self.llm_scan_enabled.set(settings.llm_scan_enabled)
@@ -1897,6 +1974,20 @@ class SettingsPage(BasePage):
                 settings.llm_model = self.vars["llm_model"].get().strip()
                 settings.llm_api_key_env = self.vars["llm_api_key_env"].get().strip() or "UMA_ASSISTANT_LLM_API_KEY"
                 settings.llm_timeout_seconds = max(10, int(self.vars["llm_timeout"].get() or "60"))
+                settings.scan_parse_attempts = min(10, max(1, int(self.vars["scan_parse_attempts"].get() or "3")))
+                settings.scan_page_retries = min(10, max(1, int(self.vars["scan_page_retries"].get() or "3")))
+                settings.scan_consecutive_failures = min(
+                    10, max(1, int(self.vars["scan_consecutive_failures"].get() or "3"))
+                )
+                settings.scan_navigation_probes = min(
+                    30, max(2, int(self.vars["scan_navigation_probes"].get() or "6"))
+                )
+                settings.scan_navigation_retries = min(
+                    10, max(1, int(self.vars["scan_navigation_retries"].get() or "3"))
+                )
+                settings.scan_wait_seconds = min(
+                    10.0, max(0.1, float(self.vars["scan_wait_seconds"].get() or "1.2"))
+                )
             if section in {"game", "ai"}:
                 backend_id = self.backend_map.get(self.vars["backend"].get(), "")
                 profile = self.profile_map.get(self.vars["device"].get()) if hasattr(self, "profile_map") else None

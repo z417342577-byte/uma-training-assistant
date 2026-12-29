@@ -75,6 +75,7 @@ class VisionProfileTests(unittest.TestCase):
             },
         ]
         callbacks = []
+        traces = []
 
         class Response:
             def __init__(self, payload):
@@ -99,6 +100,7 @@ class VisionProfileTests(unittest.TestCase):
                 model="vision-test",
                 api_key="test-key",
                 usage_callback=callbacks.append,
+                trace_callback=traces.append,
             )
             with patch("urllib.request.urlopen", side_effect=fake_urlopen), patch("uma_assistant.recognition.llm.time.sleep"):
                 result = client.complete_json(image, system_prompt="x", user_prompt="y", attempts=2)
@@ -107,6 +109,9 @@ class VisionProfileTests(unittest.TestCase):
         self.assertEqual(result["support_card"]["display_name"], "[卡] チーム")
         self.assertEqual(requests[0]["response_format"], {"type": "json_object"})
         self.assertEqual([item["success"] for item in callbacks], [False, True])
+        self.assertEqual([item["success"] for item in traces], [False, True])
+        self.assertIn("这一帧看不清", traces[0]["response_snippet"])
+        self.assertIn("support_card_detail", traces[1]["response_snippet"])
 
     def test_local_ocr_combines_id_and_cropped_nickname(self) -> None:
         reader = ProfileOcrReader(FakeOcrEngine("テストトレーナー"))

@@ -49,6 +49,7 @@ class GamePageNavigator:
         screenshots_dir: str | Path,
         *,
         ui_pack=None,
+        event_log=None,
         settle_seconds: float = 0.9,
         observe_interval_seconds: float = 0.45,
         max_unknown_probes: int = 6,
@@ -62,6 +63,7 @@ class GamePageNavigator:
         self.ocr_engine = ocr_engine
         self.screenshots_dir = Path(screenshots_dir)
         self.ui_pack = ui_pack
+        self.event_log = event_log
         self.settle_seconds = max(0.0, float(settle_seconds))
         self.observe_interval_seconds = max(0.0, float(observe_interval_seconds))
         self.max_unknown_probes = max(1, int(max_unknown_probes))
@@ -81,8 +83,20 @@ class GamePageNavigator:
             result = self.ocr_engine.recognize(path, language="ja")
             lines = [line.text for line in result.lines]
         except Exception:
-            return ObservedPage("unknown", "", str(path))
-        return ObservedPage(classify_ocr_lines(lines), compact_ocr_text(lines), str(path))
+            observed = ObservedPage("unknown", "", str(path))
+        else:
+            text = compact_ocr_text(lines)
+            observed = ObservedPage(classify_ocr_lines(lines), text, str(path))
+        if self.event_log is not None:
+            self.event_log.write(
+                "navigation.observed",
+                "页面导航观察",
+                capture_index=self._capture_index,
+                page=observed.page,
+                image_path=observed.image_path,
+                ocr_excerpt=observed.text[:500],
+            )
+        return observed
 
     def _point(self, action: NavigationClick) -> NormalizedPoint:
         if self.ui_pack is not None:
@@ -147,6 +161,9 @@ class GamePageNavigator:
             "training_menu": NavigationClick(
                 "navigation.training_menu.home", "返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
             ),
+            "training_uma_menu": NavigationClick(
+                "navigation.training_uma_menu.home", "返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
         }.get(page)
 
     @staticmethod
@@ -166,6 +183,9 @@ class GamePageNavigator:
                 "打开支援卡菜单",
                 "training.support_button",
                 TRAINING_SUPPORT_BUTTON,
+            ),
+            "training_uma_menu": NavigationClick(
+                "navigation.training_uma_menu.home", "返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
             ),
             "support_menu": NavigationClick(
                 "navigation.support.open_list",

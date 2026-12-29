@@ -537,6 +537,7 @@ class AppService:
             timeout_seconds=settings.llm_timeout_seconds,
             api_key=self.llm_api_key(),
             usage_callback=lambda item: self.llm_usage.record(**item),
+            trace_callback=lambda item: self.event_log.write("llm.trace", "视觉模型调用记录", **item),
             purpose=purpose,
             provider=settings.llm_provider,
         )
@@ -645,18 +646,19 @@ class AppService:
             self.paths.screenshots_dir,
             event_log=self.event_log,
             task_id=active_task.task_id if active_task else "",
-            settle_seconds=0.25,
+            settle_seconds=min(max(0.1, settings.scan_wait_seconds * 0.25), 0.5),
         )
         scanner = VisionInventoryScanner(
             client,
             max_screens=effective_max_screens,
+            settle_seconds=settings.scan_wait_seconds,
             model_name=settings.llm_model,
             ocr_engine=WindowsOcrEngine(),
             ui_pack=self.ui_pack(),
             click_executor=executor,
-            parse_attempts=3,
-            page_retries=3,
-            max_consecutive_failures=3,
+            parse_attempts=settings.scan_parse_attempts,
+            page_retries=settings.scan_page_retries,
+            max_consecutive_failures=settings.scan_consecutive_failures,
             event_log=self.event_log,
         )
         self.event_log.write("inventory_scan.started", "库存只读扫描开始", scan_type=scan_type, account_id=account_id)
@@ -693,7 +695,7 @@ class AppService:
             self.paths.screenshots_dir,
             event_log=self.event_log,
             task_id=task.task_id if task else "",
-            settle_seconds=0.25,
+            settle_seconds=min(max(0.1, settings.scan_wait_seconds * 0.25), 0.5),
         )
         ocr_engine = WindowsOcrEngine()
         navigator = GamePageNavigator(
@@ -702,7 +704,10 @@ class AppService:
             ocr_engine,
             self.paths.screenshots_dir,
             ui_pack=self.ui_pack(),
-            settle_seconds=0.85,
+            event_log=self.event_log,
+            settle_seconds=min(max(0.3, settings.scan_wait_seconds * 0.75), 3.0),
+            max_unknown_probes=settings.scan_navigation_probes,
+            max_action_attempts=settings.scan_navigation_retries,
         )
         self.event_log.write(
             "inventory_scan.automatic_started",
@@ -759,13 +764,14 @@ class AppService:
             scanner = VisionInventoryScanner(
                 client,
                 max_screens=max(1, int(max_screens)),
+                settle_seconds=settings.scan_wait_seconds,
                 model_name=settings.llm_model,
                 ocr_engine=ocr_engine,
                 ui_pack=self.ui_pack(),
                 click_executor=executor,
-                parse_attempts=3,
-                page_retries=3,
-                max_consecutive_failures=3,
+                parse_attempts=settings.scan_parse_attempts,
+                page_retries=settings.scan_page_retries,
+                max_consecutive_failures=settings.scan_consecutive_failures,
                 event_log=self.event_log,
             )
             result = scanner.scan("support_cards", account_id, backend, self.paths.screenshots_dir)
@@ -858,3 +864,55 @@ class AppService:
             "catalog_counts": self.catalog.counts(),
             "data_dir": str(self.paths.root),
         }
+
+    def export_diagnostic_bundle(self) -> Path:
+        from uma_assistant.runtime.diagnostics import DiagnosticPackageBuilder
+
+        builder = DiagnosticPackageBuilder(self.paths, self.event_log)
+        target = builder.build(
+            settings=self.settings(),
+            dashboard=self.dashboard(),
+            usage_summary=self.llm_usage.summary(),
+        )
+        self.event_log.write("diagnostics.exported", "已导出脱敏诊断包", path=str(target))
+        return target
+
+    def replay_page_directory(self, directory: str | Path) -> tuple[dict[str, Any], Path]:
+        from uma_assistant.replay.offline import replay_page_classification
+
+        timestamp = time.strftime("%Y%m%d-%H%M%S")
+        output = self.paths.exports_dir / f"replay-pages-{timestamp}.json"
+        report = replay_page_classification(directory, output_path=output)
+        self.event_log.write(
+            "replay.pages.completed",
+            "离线页面回放完成",
+            directory=str(Path(directory).resolve()),
+            frames=len(report["frames"]),
+            report=str(output),
+        )
+        return report, output
+
+    def replay_support_detail_directory(self, directory: str | Path) -> tuple[dict[str, Any], Path]:
+        from uma_assistant.replay.offline import replay_support_detail_recognition
+
+        settings = self.settings()
+        if not settings.llm_base_url or not settings.llm_model:
+            raise ValueError("尚未配置视觉模型地址和模型名称")
+        timestamp = time.strftime("%Y%m%d-%H%M%S")
+        output = self.paths.exports_dir / f"replay-support-details-{timestamp}.json"
+        report = replay_support_detail_recognition(
+            directory,
+            self.create_llm_client(purpose="offline_support_detail_replay"),
+            output_path=output,
+            parse_attempts=settings.scan_parse_attempts,
+        )
+        self.event_log.write(
+            "replay.support_details.completed",
+            "离线支援卡详情回放完成",
+            directory=str(Path(directory).resolve()),
+            frames=report["frames"],
+            parsed=report["parsed"],
+            failed=report["failed"],
+            report=str(output),
+        )
+        return report, output

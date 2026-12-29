@@ -165,6 +165,15 @@ $env:PYTHONPATH = "$PWD\src"
 
 视觉模型请求启用 `response_format: json_object`，客户端同时支持代码块和夹带说明文字的 JSON 提取；单张详情卡遇到网络失败、非 JSON 或结构无效会原位重试，仍失败时记录警告并继续下一张，只有连续失败达到阈值才结束扫描。扫描结果与警告最终显示在导入确认框中，用户可以保留部分结果或取消导入。
 
+“助手设置 → AI 模型 → 扫描稳定性”可调整单卡解析重试次数、页面点击重试次数、连续失败停止阈值、页面识别探测次数、导航点击重试次数和扫描等待秒数。每次导航会记录页面分类、OCR 摘要和截图；每次模型尝试会记录脱敏后的响应片段、错误、重试次数与 token；自动点击继续记录前后截图和坐标。
+
+“运行与诊断”页支持一键导出脱敏诊断包，包含设置、总览、模型用量、最近事件日志和最近截图，不包含 DPAPI 密钥文件；API Key、Authorization、Cookie、密码等字段会在打包前脱敏。离线回放可完全脱离游戏运行：界面按钮可对截图目录重跑页面分类或使用已配置模型重跑支援卡详情识别，命令行也可执行：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\offline_replay.py pages path\to\screenshots
+.\.venv\Scripts\python.exe scripts\offline_replay.py support-details path\to\screenshots --out replay.json
+```
+
 Steam 自动点击默认复刻初星助手的窗口消息方案：程序读取当前静止鼠标位置，通过 `SetWindowPos` 把目标客户区像素对齐到鼠标下，再用 `PostMessageW` 发送 `WM_LBUTTONDOWN/UP`，因此不调用 `SetCursorPos`、不移动用户鼠标。账号识别和库存扫描结束后会自动把游戏窗口恢复到任务前位置；每次点击保存前后 PNG、客户区像素、窗口状态和执行结果。若实机证明某版本游戏不接受后台鼠标消息，可设置环境变量 `UMA_CLICK_MODE=physical_cursor`，改用真实光标点击回退；游戏以管理员运行时助手也需要同等权限。
 
 Steam 设备列表只保留可见且有有效客户区的游戏主窗口，不显示 `Default IME`、`MSCTFIME UI` 等隐藏辅助窗口。游戏重启导致 PID、窗口句柄变化后，如果本机只有一个赛马娘主窗口，程序会自动重连并把保存的旧设备 ID 更新为当前主窗口。
