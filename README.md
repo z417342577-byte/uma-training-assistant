@@ -132,16 +132,19 @@ $env:PYTHONPATH = "$PWD\src"
 
 ## 数据与安全
 
-默认用户数据目录：
+数据根目录随应用根目录保存：
 
 ```text
-%LOCALAPPDATA%\UmaTrainingAssistant
+源码模式：  <源码根目录>\data
+安装模式：  <安装根目录>\data
 ```
 
-也可通过 `UMA_ASSISTANT_DATA_DIR` 重定向。版本库已排除虚拟环境、数据库、日志、截图、报告、凭据、缓存、构建物和本地安装包。
+当前工作区源码模式的数据目录是 `D:\uma\data`；默认当前用户安装模式是 `%LOCALAPPDATA%\Programs\UmaTrainingAssistant\data`。数据库、日志、截图、报告、导出和缓存都位于这个 `data` 目录下。`data/` 已被 `.gitignore` 排除，启动应用后产生的内容不会进入 GitHub 源码仓库。
+
+测试、迁移或故障排查可通过 `UMA_ASSISTANT_DATA_DIR` 临时重定向数据目录。安装器与引导器会显式设置应用根目录和数据目录；卸载默认保留 `<安装目录>\data`，只有显式传递 `--delete-data` 才删除。
 
 账号数据不会跨账号混用。真实游戏账号密码、验证码、Cookie 和截图不要提交到仓库。
 
 ## 仓库
 
-本地 Git 仓库已初始化。项目功能、测试和打包验收完成后再创建 GitHub 远程仓库并推送；当前尚未配置远程地址。
+GitHub 源码仓库：[z417342577-byte/uma-training-assistant](https://github.com/z417342577-byte/uma-training-assistant)。本地默认分支为 `main`，跟踪 `origin/main`。正式 Releases 仍在功能、测试、下载地址和代码签名全部完成后发布。

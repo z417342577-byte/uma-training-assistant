@@ -36,10 +36,10 @@ namespace UmaAssistant.Uninstaller
                 }
                 if (deleteData)
                 {
-                    string data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UmaTrainingAssistant");
+                    string data = Path.Combine(installRoot, "data");
                     if (Directory.Exists(data)) Directory.Delete(data, true);
                 }
-                ScheduleSelfDelete(installRoot);
+                ScheduleSelfDelete(installRoot, deleteData);
                 Console.WriteLine("卸载完成，正在清理卸载程序。");
                 return 0;
             }
@@ -64,10 +64,20 @@ namespace UmaAssistant.Uninstaller
             Registry.CurrentUser.DeleteSubKeyTree("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\UmaTrainingAssistant", false);
         }
 
-        private static void ScheduleSelfDelete(string installRoot)
+        private static void ScheduleSelfDelete(string installRoot, bool removeDirectory)
         {
             string self = Assembly.GetExecutingAssembly().Location;
-            string command = "/c ping -n 3 127.0.0.1 >nul & del /f /q " + Quote(self) + " & rmdir /s /q " + Quote(installRoot);
+            string command = "/c ping -n 3 127.0.0.1 >nul & del /f /q " + Quote(self);
+            if (removeDirectory)
+            {
+                command += " & rmdir /s /q " + Quote(installRoot);
+            }
+            else
+            {
+                // Remove the install directory only when it is empty; the sibling data
+                // directory is intentionally preserved by default.
+                command += " & rmdir /q " + Quote(installRoot);
+            }
             ProcessStartInfo start = new ProcessStartInfo("cmd.exe", command);
             start.UseShellExecute = false;
             start.CreateNoWindow = true;

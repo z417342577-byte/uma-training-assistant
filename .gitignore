@@ -11,9 +11,9 @@ __pycache__/
 htmlcov/
 .tmp_tests/
 
-build/
-dist/
-release/
+/build/
+/dist/
+/release/
 *.spec.bak
 
 .env
@@ -22,12 +22,12 @@ secrets/
 credentials/
 *.key
 
-data/
-logs/
-reports/
-screenshots/
-runtime/
-device-profiles/
+/data/
+/logs/
+/reports/
+/screenshots/
+/runtime/
+/device-profiles/
 *.sqlite
 *.sqlite3
 *.db

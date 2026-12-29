@@ -477,6 +477,8 @@ namespace UmaAssistant.Bootstrap
             start.UseShellExecute = false;
             start.Arguments = JoinArguments(active.Launch.Arguments);
             start.EnvironmentVariables["PYTHONPATH"] = Path.Combine(versionRoot, "app");
+            start.EnvironmentVariables["UMA_ASSISTANT_APP_ROOT"] = InstallRoot;
+            start.EnvironmentVariables["UMA_ASSISTANT_DATA_DIR"] = Path.Combine(InstallRoot, "data");
             Process.Start(start);
         }
 

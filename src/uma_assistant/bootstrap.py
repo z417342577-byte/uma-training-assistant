@@ -207,7 +207,16 @@ class BootstrapInstaller:
         if not executable.exists():
             raise BootstrapError(f"程序入口不存在：{executable}")
         creationflags = 0x00000008 if os.name == "nt" else 0  # DETACHED_PROCESS
-        return subprocess.Popen([str(executable), *component.launch.arguments], cwd=executable.parent, creationflags=creationflags)
+        environment = os.environ.copy()
+        environment["PYTHONPATH"] = str(self.runtime.version_dir(str(current["directory"])) / "app")
+        environment["UMA_ASSISTANT_APP_ROOT"] = str(self.install_root)
+        environment["UMA_ASSISTANT_DATA_DIR"] = str(self.install_root / "data")
+        return subprocess.Popen(
+            [str(executable), *component.launch.arguments],
+            cwd=executable.parent,
+            env=environment,
+            creationflags=creationflags,
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:
