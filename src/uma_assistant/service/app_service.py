@@ -372,6 +372,24 @@ class AppService:
         task_id = self.settings().active_task_id
         return self.tasks.get(task_id) if task_id else None
 
+    def account_profile_reader(self):
+        from uma_assistant.recognition.llm import VisionLlmClient
+        from uma_assistant.recognition.profile import ProfileOcrReader, VisionProfileInterpreter
+        from uma_assistant.recognition.windows_ocr import WindowsOcrEngine
+
+        settings = self.settings()
+        interpreter = None
+        if settings.llm_scan_enabled:
+            interpreter = VisionProfileInterpreter(
+                VisionLlmClient(
+                    base_url=settings.llm_base_url,
+                    model=settings.llm_model,
+                    api_key_env=settings.llm_api_key_env,
+                    timeout_seconds=settings.llm_timeout_seconds,
+                )
+            )
+        return ProfileOcrReader(WindowsOcrEngine(), interpreter)
+
     def add_stamina_item(self, item: StaminaItemStock) -> None:
         self.stamina_inventory.upsert(item)
 
@@ -432,7 +450,10 @@ class AppService:
             errors.append("未选择启动设备")
         scanner = self.library_scanners.get(scan_type)
         if scanner is None:
-            errors.append("该页面扫描适配器与识别模板尚未标定")
+            if settings.llm_scan_enabled:
+                errors.append("该页面扫描导航适配器尚未标定；视觉大模型只负责低置信度页面解析，不能替代翻页、滚动和确认流程")
+            else:
+                errors.append("该页面扫描适配器与识别模板尚未标定，且未启用视觉大模型辅助扫描")
         if errors:
             result = ScanResult(scan_type, "paused", "扫描已暂停，未执行任何游戏点击", errors)
         else:

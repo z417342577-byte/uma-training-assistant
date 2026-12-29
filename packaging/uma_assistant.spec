@@ -7,7 +7,10 @@ analysis = Analysis(
     [str(project_root / "src" / "uma_assistant" / "__main__.py")],
     pathex=[str(project_root / "src")],
     binaries=[],
-    datas=[(str(project_root / "resources" / "catalog"), "resources/catalog")],
+    datas=[
+        (str(project_root / "resources" / "catalog"), "resources/catalog"),
+        (str(project_root / "resources" / "ocr"), "resources/ocr"),
+    ],
     hiddenimports=["tkinter", "tkinter.ttk", "sqlite3"],
     hookspath=[],
     hooksconfig={},

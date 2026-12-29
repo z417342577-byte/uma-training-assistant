@@ -158,6 +158,12 @@ class AssistantSettings:
     screenshot_retention_days: int = 7
     log_retention_days: int = 7
     active_task_id: str = ""
+    llm_scan_enabled: bool = False
+    llm_provider: str = "openai_compatible"
+    llm_base_url: str = ""
+    llm_model: str = ""
+    llm_api_key_env: str = "UMA_ASSISTANT_LLM_API_KEY"
+    llm_timeout_seconds: int = 60
 
 
 @dataclass(slots=True)

@@ -1,0 +1,90 @@
+from __future__ import annotations
+
+import unittest
+
+from uma_assistant.recognition.llm import VisionLlmClient
+from uma_assistant.recognition.profile import ProfileOcrReader, ProfileReadResult, VisionProfileInterpreter
+from uma_assistant.recognition.windows_ocr import OcrLine, OcrResult, OcrWord
+
+
+class FakeOcrEngine:
+    def __init__(self, nickname: str = "") -> None:
+        self.nickname = nickname
+
+    def recognize(self, image_path, *, language="ja", crop=None, scale=1.0):
+        if crop is None:
+            return OcrResult(
+                "ja",
+                1883,
+                1090,
+                [
+                    OcrLine("プ ロ フ ィ ー ル"),
+                    OcrLine("トレ ー ナ ー ID"),
+                    OcrLine("123 456 789"),
+                ],
+            )
+        words = [OcrWord(char, index * 50, 20, 40, 40) for index, char in enumerate(self.nickname)]
+        return OcrResult("ja", 585, 240, [OcrLine(" ".join(self.nickname), words)])
+
+
+class FakeLlmInterpreter:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def interpret(self, image_path):
+        return ProfileReadResult("profile", "123456789", self.name, 0.96, str(image_path), [], used_llm=True, source="vision_llm")
+
+
+class FakeLlmClient:
+    def __init__(self, response: dict) -> None:
+        self.response = response
+
+    def complete_json(self, image_path, *, system_prompt, user_prompt):
+        return self.response
+
+
+class VisionProfileTests(unittest.TestCase):
+    def test_local_ocr_combines_id_and_cropped_nickname(self) -> None:
+        reader = ProfileOcrReader(FakeOcrEngine("テストトレーナー"))
+        result = reader.read("profile.bmp")
+        self.assertEqual(result.page, "profile")
+        self.assertEqual(result.trainer_id, "123456789")
+        self.assertEqual(result.trainer_name, "テストトレーナー")
+        self.assertFalse(result.used_llm)
+
+    def test_missing_nickname_uses_configured_vision_interpreter_as_fallback(self) -> None:
+        reader = ProfileOcrReader(FakeOcrEngine(""), FakeLlmInterpreter("視覚モデル名"))
+        result = reader.read("profile.bmp")
+        self.assertEqual(result.page, "profile")
+        self.assertEqual(result.trainer_id, "123456789")
+        self.assertEqual(result.trainer_name, "視覚モデル名")
+        self.assertTrue(result.used_llm)
+        self.assertEqual(result.source, "local_ocr+vision_llm")
+
+    def test_vision_interpreter_validates_model_json(self) -> None:
+        client = FakeLlmClient(
+            {"page": "profile", "trainer_id": "123 456 789", "trainer_name": "テスト モデル", "confidence": 0.93}
+        )
+        interpreter = VisionProfileInterpreter(client)
+        result = interpreter.interpret("profile.bmp")
+        self.assertEqual(result.page, "profile")
+        self.assertEqual(result.trainer_id, "123456789")
+        self.assertEqual(result.trainer_name, "テストモデル")
+        self.assertTrue(result.used_llm)
+
+    def test_vision_interpreter_rejects_non_nine_digit_id(self) -> None:
+        client = FakeLlmClient(
+            {"page": "profile", "trainer_id": "12345", "trainer_name": "テスト", "confidence": 0.9}
+        )
+        result = VisionProfileInterpreter(client).interpret("profile.bmp")
+        self.assertEqual(result.trainer_id, "")
+        self.assertTrue(result.errors)
+
+    def test_llm_client_without_key_fails_before_network(self) -> None:
+        client = VisionLlmClient(base_url="https://example.invalid/v1", model="vision-test", api_key_env="UMA_TEST_MISSING_KEY")
+        with self.assertRaisesRegex(RuntimeError, "环境变量"):
+            client.complete_json("profile.bmp", system_prompt="x", user_prompt="y")
+
+
+if __name__ == "__main__":
+    unittest.main()

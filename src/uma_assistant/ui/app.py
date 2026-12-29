@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import struct
 import subprocess
 import uuid
 from datetime import datetime
@@ -29,9 +28,10 @@ from uma_assistant.domain.models import (
     StaminaRecoveryPreset,
 )
 from uma_assistant.service import AppService
+from uma_assistant.runtime.screenshots import save_bgra_bmp
 from uma_assistant.ui.theme import COLORS, configure_styles
 from uma_assistant.version import APP_NAME, VERSION
-from uma_assistant.workflows.account_identification import account_identification_steps
+from uma_assistant.workflows.account_identification import AccountIdentificationWorkflow, account_identification_steps
 
 
 class DesktopApp(tk.Tk):
@@ -1265,7 +1265,7 @@ class RuntimePage(BasePage):
         ttk.Entry(form, textvariable=self.trainer_name_var, width=28).grid(row=0, column=3, padx=(8, 0), pady=5)
         buttons = tk.Frame(flow_card, bg=COLORS["surface"])
         buttons.pack(fill="x", padx=16, pady=(0, 14))
-        ttk.Button(buttons, text="打开资料页识别", command=self._explain_profile_open).pack(side="left")
+        ttk.Button(buttons, text="打开资料页并识别", command=self._open_profile_and_read).pack(side="left")
         ttk.Button(buttons, text="匹配并绑定账号", style="Accent.TButton", command=self._bind_account).pack(side="left", padx=8)
         ttk.Button(buttons, text="查看诊断日志", command=lambda: self.app.show_page("logs")).pack(side="right")
         recent_card = tk.Frame(right, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
@@ -1274,20 +1274,6 @@ class RuntimePage(BasePage):
         self.recent_text = tk.Text(recent_card, relief="flat", bg=COLORS["surface"], fg=COLORS["text"], height=7, wrap="word", font=("Microsoft YaHei UI", 10))
         self.recent_text.pack(fill="both", expand=True, padx=16, pady=(0, 14))
         self.recent_text.configure(state="disabled")
-
-    @staticmethod
-    def _write_bmp(path: Path, captured) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        width, height = captured.width, captured.height
-        row_bytes = width * 4
-        file_size = 54 + row_bytes * height
-        header = struct.pack("<2sIHHI", b"BM", file_size, 0, 0, 54)
-        dib = struct.pack("<IiiHHIIiiII", 40, width, height, 1, 32, 0, row_bytes * height, 0, 0, 0, 0)
-        with path.open("wb") as handle:
-            handle.write(header)
-            handle.write(dib)
-            for y in range(height - 1, -1, -1):
-                handle.write(captured.data[y * captured.stride : y * captured.stride + row_bytes])
 
     def refresh(self) -> None:
         task = self.service.active_task()
@@ -1321,7 +1307,7 @@ class RuntimePage(BasePage):
             backend.connect(settings.startup_device_id)
             captured = backend.capture_game_viewport()
             path = self.service.paths.screenshots_dir / "runtime-latest.bmp"
-            self._write_bmp(path, captured)
+            save_bgra_bmp(path, captured)
             image = tk.PhotoImage(file=str(path))
             factor = max(1, image.width() // 380, image.height() // 420)
             if factor > 1:
@@ -1334,14 +1320,58 @@ class RuntimePage(BasePage):
             self.screen_status.configure(text="画面刷新失败")
             messagebox.showerror("刷新画面失败", str(exc), parent=self)
 
-    def _explain_profile_open(self) -> None:
-        steps = "\n".join(f"{index + 1}. {step.description}" for index, step in enumerate(account_identification_steps()))
-        self.service.event_log.write("account_identification.prompt", "已提示用户打开游戏资料页识别账号")
-        messagebox.showinfo(
-            "打开资料页识别",
-            f"{steps}\n\n当前资料页 OCR 和菜单点击标定尚未启用，程序不会盲点。请在游戏中打开プロフィール页面后，读取上方训练员 ID 与昵称并输入下方确认。",
-            parent=self,
+    def _open_profile_and_read(self) -> None:
+        task = self.service.active_task()
+        if task is None:
+            messagebox.showwarning("没有运行任务", "请先在多轮任务页开始执行任务。", parent=self)
+            return
+        settings = self.service.settings()
+        if not settings.startup_backend_id or not settings.startup_device_id:
+            messagebox.showwarning("没有设备", "请先在设备连接页选择启动设备。", parent=self)
+            return
+        try:
+            backend = self.service.registry.get(settings.startup_backend_id)
+            backend.connect(settings.startup_device_id)
+            workflow = AccountIdentificationWorkflow(self.service.account_profile_reader())
+            captured = workflow.read_current_or_open_profile(backend, self.service.paths.screenshots_dir)
+        except Exception as exc:
+            self.service.event_log.write("account_identification.failed", "账号资料页识别失败", error=str(exc))
+            messagebox.showerror("资料页识别失败", str(exc), parent=self)
+            return
+        read = captured.read
+        self.service.event_log.write(
+            "account_identification.result",
+            "账号资料页 OCR 完成",
+            page=read.page,
+            trainer_id=read.trainer_id,
+            has_nickname=bool(read.trainer_name),
+            clicked_profile_button=captured.clicked_profile_button,
+            used_llm=read.used_llm,
+            source=read.source,
+            errors=read.errors,
         )
+        if read.page == "profile" and read.trainer_id:
+            self.trainer_id_var.set(read.trainer_id)
+            self.trainer_name_var.set(read.trainer_name)
+            notes = []
+            if read.trainer_name:
+                notes.append(f"识别昵称：{read.trainer_name}")
+            else:
+                notes.append("昵称未可靠识别，请人工补充")
+            if captured.clicked_profile_button:
+                notes.append("已根据菜单页识别结果点击“プロフィール/トレーナー名刺”")
+            messagebox.showinfo(
+                "资料页识别完成",
+                f"训练员 ID：{read.trainer_id}\n" + "\n".join(notes) + "\n\n请核对字段后点击“匹配并绑定账号”。",
+                parent=self,
+            )
+            return
+        detail = "\n".join(f"· {item}" for item in read.errors) or "未发现可识别的训练员 ID 与プロフィール标题。"
+        if read.page == "menu":
+            detail = "已识别到菜单页，但点击资料入口后未进入或未识别到プロフィール页面。\n" + detail
+        elif read.page == "unknown":
+            detail = "当前页面不是已标定的菜单页或资料页，程序未执行点击。请先返回首页并打开右侧メニュー。\n" + detail
+        messagebox.showwarning("尚未识别资料页", detail, parent=self)
 
     def _bind_account(self) -> None:
         task = self.service.active_task()
@@ -1410,8 +1440,9 @@ class SettingsPage(BasePage):
         self.header("助手设置", "启动沿用设置与每个任务自己的平台、设备快照相互独立。")
         panel = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
         panel.pack(fill="x")
-        self.vars = {key: tk.StringVar() for key in ("backend", "device", "interval", "wait", "shots", "logs")}
+        self.vars = {key: tk.StringVar() for key in ("backend", "device", "interval", "wait", "shots", "logs", "llm_base_url", "llm_model", "llm_api_key_env", "llm_timeout")}
         self.auto_reconnect = tk.BooleanVar(value=True)
+        self.llm_scan_enabled = tk.BooleanVar(value=False)
         self.backend_map: dict[str, str] = {}
         rows = [("default_backend", "启动沿用平台", "backend"), ("default_device", "启动沿用设备", "device"), ("interval", "重连间隔（秒）", "interval"), ("wait", "最长等待（秒）", "wait"), ("shots", "截图保留天数", "shots"), ("logs", "日志保留天数", "logs")]
         for row, (_, label, key) in enumerate(rows):
@@ -1426,7 +1457,13 @@ class SettingsPage(BasePage):
             else:
                 ttk.Entry(panel, textvariable=self.vars[key], width=48).grid(row=row, column=1, sticky="w", padx=18, pady=9)
         ttk.Checkbutton(panel, text="断线后自动重连", variable=self.auto_reconnect).grid(row=6, column=1, sticky="w", padx=18, pady=8)
-        ttk.Button(panel, text="保存设置", style="Accent.TButton", command=self._save).grid(row=7, column=1, sticky="w", padx=18, pady=(8, 18))
+        ttk.Label(panel, text="资料库扫描视觉大模型（API Key 只从环境变量读取）", style="Section.TLabel").grid(row=7, column=0, columnspan=2, sticky="w", padx=18, pady=(14, 4))
+        llm_rows = [("OpenAI 兼容地址", "llm_base_url"), ("视觉模型名称", "llm_model"), ("API Key 环境变量名", "llm_api_key_env"), ("超时秒数", "llm_timeout")]
+        for offset, (label, key) in enumerate(llm_rows, start=8):
+            ttk.Label(panel, text=label, style="Card.TLabel").grid(row=offset, column=0, sticky="w", padx=18, pady=6)
+            ttk.Entry(panel, textvariable=self.vars[key], width=48).grid(row=offset, column=1, sticky="w", padx=18, pady=6)
+        ttk.Checkbutton(panel, text="启用视觉大模型辅助扫描与低置信度解析", variable=self.llm_scan_enabled).grid(row=12, column=1, sticky="w", padx=18, pady=8)
+        ttk.Button(panel, text="保存设置", style="Accent.TButton", command=self._save).grid(row=13, column=1, sticky="w", padx=18, pady=(8, 18))
         self.status = ttk.Label(self, text="", style="Muted.TLabel")
         self.status.pack(anchor="w", pady=14)
 
@@ -1445,7 +1482,12 @@ class SettingsPage(BasePage):
         self.vars["wait"].set(str(settings.max_wait_seconds))
         self.vars["shots"].set(str(settings.screenshot_retention_days))
         self.vars["logs"].set(str(settings.log_retention_days))
+        self.vars["llm_base_url"].set(settings.llm_base_url)
+        self.vars["llm_model"].set(settings.llm_model)
+        self.vars["llm_api_key_env"].set(settings.llm_api_key_env)
+        self.vars["llm_timeout"].set(str(settings.llm_timeout_seconds))
         self.auto_reconnect.set(settings.auto_reconnect)
+        self.llm_scan_enabled.set(settings.llm_scan_enabled)
         self._refresh_devices(selected_id=settings.startup_device_id)
 
     def _refresh_devices(self, selected_id: str = "") -> None:
@@ -1462,15 +1504,19 @@ class SettingsPage(BasePage):
         if profile is None and backend_id and self.backend_lookup[backend_id]["backend_status"] == "available":
             messagebox.showwarning("没有启动设备", "请先在“设备连接”页选择并保存一台启动设备。", parent=self)
             return
-        settings = AssistantSettings(
-            startup_backend_id=backend_id,
-            startup_device_id=profile.device_id if profile else "",
-            auto_reconnect=bool(self.auto_reconnect.get()),
-            reconnect_interval_seconds=max(1, int(self.vars["interval"].get() or "5")),
-            max_wait_seconds=max(5, int(self.vars["wait"].get() or "60")),
-            screenshot_retention_days=max(1, int(self.vars["shots"].get() or "7")),
-            log_retention_days=max(1, int(self.vars["logs"].get() or "7")),
-        )
+        settings = self.service.settings()
+        settings.startup_backend_id = backend_id
+        settings.startup_device_id = profile.device_id if profile else ""
+        settings.auto_reconnect = bool(self.auto_reconnect.get())
+        settings.reconnect_interval_seconds = max(1, int(self.vars["interval"].get() or "5"))
+        settings.max_wait_seconds = max(5, int(self.vars["wait"].get() or "60"))
+        settings.screenshot_retention_days = max(1, int(self.vars["shots"].get() or "7"))
+        settings.log_retention_days = max(1, int(self.vars["logs"].get() or "7"))
+        settings.llm_scan_enabled = bool(self.llm_scan_enabled.get())
+        settings.llm_base_url = self.vars["llm_base_url"].get().strip()
+        settings.llm_model = self.vars["llm_model"].get().strip()
+        settings.llm_api_key_env = self.vars["llm_api_key_env"].get().strip() or "UMA_ASSISTANT_LLM_API_KEY"
+        settings.llm_timeout_seconds = max(10, int(self.vars["llm_timeout"].get() or "60"))
         try:
             self.service.save_settings(settings)
         except Exception as exc:

@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
+from pathlib import Path
 
 from uma_assistant.devices.base import NormalizedPoint
+from uma_assistant.recognition.profile import ProfileOcrReader, ProfileReadResult
+from uma_assistant.runtime.screenshots import save_bgra_bmp
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,3 +42,34 @@ def account_identification_steps() -> list[AccountIdentificationStep]:
         ),
         AccountIdentificationStep("bind_account", "按训练员 ID 与昵称匹配或创建账号并绑定任务", expected_page="profile"),
     ]
+
+
+@dataclass(slots=True)
+class AccountProfileCaptureResult:
+    read: ProfileReadResult
+    clicked_profile_button: bool = False
+    image_paths: list[str] | None = None
+
+
+class AccountIdentificationWorkflow:
+    def __init__(self, reader: ProfileOcrReader | None = None) -> None:
+        self.reader = reader or ProfileOcrReader()
+
+    def read_current_or_open_profile(self, backend, screenshots_dir: str | Path) -> AccountProfileCaptureResult:
+        directory = Path(screenshots_dir)
+        first_capture = backend.capture_game_viewport()
+        first_path = save_bgra_bmp(directory / "account-identification-current.bmp", first_capture)
+        first_read = self.reader.read(first_path)
+        images = [str(first_path)]
+        if first_read.page == "profile":
+            return AccountProfileCaptureResult(first_read, False, images)
+        if first_read.page != "menu":
+            return AccountProfileCaptureResult(first_read, False, images)
+
+        backend.tap(PROFILE_MENU_BUTTON)
+        time.sleep(1.2)
+        second_capture = backend.capture_game_viewport()
+        second_path = save_bgra_bmp(directory / "account-identification-profile.bmp", second_capture)
+        images.append(str(second_path))
+        second_read = self.reader.read(second_path)
+        return AccountProfileCaptureResult(second_read, True, images)

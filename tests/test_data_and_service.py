@@ -41,12 +41,17 @@ class DataAndServiceTests(unittest.TestCase):
             startup_device_id="steam:1:2",
             auto_reconnect=False,
             reconnect_interval_seconds=9,
+            llm_scan_enabled=True,
+            llm_base_url="https://llm.example.invalid/v1",
+            llm_model="vision-model",
         )
         self.service.save_settings(settings)
         loaded = self.service.settings()
         self.assertEqual(loaded.startup_device_id, "steam:1:2")
         self.assertFalse(loaded.auto_reconnect)
         self.assertEqual(loaded.reconnect_interval_seconds, 9)
+        self.assertTrue(loaded.llm_scan_enabled)
+        self.assertEqual(loaded.llm_model, "vision-model")
 
     def test_accounts_are_isolated_in_stamina_inventory(self) -> None:
         from uma_assistant.domain.models import StaminaItemStock
