@@ -1,0 +1,238 @@
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+from uma_assistant.data.catalog import CatalogPackage, CatalogService, load_catalog_package
+from uma_assistant.data.database import Database
+from uma_assistant.data.repositories import (
+    AccountRepository,
+    DeviceProfileRepository,
+    RunRepository,
+    SettingsRepository,
+    StaminaInventoryRepository,
+    StaminaUsageRepository,
+    TaskRepository,
+)
+from uma_assistant.devices.base import DeviceBackendError
+from uma_assistant.devices.registry import DeviceRegistry, build_default_registry
+from uma_assistant.domain.enums import BackendStatus, SelectionMode
+from uma_assistant.domain.models import (
+    AssistantSettings,
+    DeviceDescriptor,
+    DeviceProfile,
+    ExecutionTarget,
+    MultiRoundTask,
+    StaminaItemStock,
+)
+from uma_assistant.runtime.event_log import EventLog
+from uma_assistant.runtime.paths import AppPaths
+from uma_assistant.workflows.stamina import StaminaWorkflow
+
+
+@dataclass(slots=True)
+class PreflightResult:
+    ok: bool
+    errors: list[str] = field(default_factory=list)
+    target: ExecutionTarget | None = None
+    device: DeviceDescriptor | None = None
+    details: dict[str, Any] = field(default_factory=dict)
+
+
+class AppService:
+    def __init__(self, paths: AppPaths | None = None, registry: DeviceRegistry | None = None) -> None:
+        self.paths = (paths or AppPaths.discover()).ensure()
+        self.database = Database(self.paths.database_file)
+        self.database.initialize()
+        self.registry = registry or build_default_registry()
+        self.event_log = EventLog(self.paths.logs_dir / "events.jsonl")
+        self.settings_repo = SettingsRepository(self.database)
+        self.accounts = AccountRepository(self.database)
+        self.device_profiles = DeviceProfileRepository(self.database)
+        self.tasks = TaskRepository(self.database)
+        self.runs = RunRepository(self.database)
+        self.stamina_inventory = StaminaInventoryRepository(self.database)
+        self.stamina_usage = StaminaUsageRepository(self.database)
+        self.catalog = CatalogService(self.database)
+        self.stamina_workflow = StaminaWorkflow(self.stamina_inventory, self.stamina_usage)
+
+    def settings(self) -> AssistantSettings:
+        return self.settings_repo.get()
+
+    def save_settings(self, settings: AssistantSettings) -> None:
+        if settings.startup_backend_id:
+            backend = self.registry.get(settings.startup_backend_id)
+            if settings.startup_device_id and backend.descriptor.backend_status is not BackendStatus.AVAILABLE:
+                raise ValueError("预留或停用的后端不能保存为启动设备")
+        self.settings_repo.save(settings)
+        self.event_log.write("settings.saved", "已保存助手设置", backend_id=settings.startup_backend_id)
+
+    def list_backends(self) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
+        for descriptor in self.registry.descriptors():
+            result.append(
+                {
+                    "backend_id": descriptor.backend_id,
+                    "display_name": descriptor.display_name,
+                    "family": descriptor.family.value,
+                    "scope_status": descriptor.scope_status.value,
+                    "backend_status": descriptor.backend_status.value,
+                    "transport_summary": descriptor.transport_summary,
+                    "implementation_version": descriptor.implementation_version,
+                    "capabilities": descriptor.capabilities,
+                }
+            )
+        return result
+
+    def refresh_devices(self, backend_id: str) -> list[DeviceDescriptor]:
+        backend = self.registry.get(backend_id)
+        return backend.list_devices()
+
+    def use_device(self, backend_id: str, device: DeviceDescriptor) -> AssistantSettings:
+        descriptor = self.registry.get(backend_id).descriptor
+        if descriptor.backend_status is not BackendStatus.AVAILABLE:
+            raise ValueError("该平台尚未接入，不能设为启动设备")
+        settings = self.settings()
+        settings.startup_backend_id = backend_id
+        settings.startup_device_id = device.device_id
+        self.save_settings(settings)
+        profile = DeviceProfile(
+            device_id=device.device_id,
+            backend_id=backend_id,
+            display_name=device.display_name,
+            instance_reference=device.serial_reference,
+            resolution=device.resolution,
+            metadata=dict(device.details),
+        )
+        self.device_profiles.save(profile)
+        self.event_log.write("device.selected", "已选择启动设备", backend_id=backend_id, device_id=device.device_id)
+        return settings
+
+    def test_device(self, backend_id: str, device_id: str) -> PreflightResult:
+        backend = self.registry.get(backend_id)
+        errors: list[str] = []
+        if backend.descriptor.backend_status is not BackendStatus.AVAILABLE:
+            errors.append(f"{backend.descriptor.display_name} 接口待接入")
+            return PreflightResult(False, errors)
+        try:
+            device = backend.connect(device_id)
+            geometry = backend.get_viewport_geometry()
+            capture = backend.capture_game_viewport()
+            if capture.width <= 0 or capture.height <= 0 or len(capture.data) < capture.stride * capture.height:
+                errors.append("截图像素数据不完整")
+            if not backend.health_check():
+                errors.append("设备健康检查失败")
+            details = {
+                "viewport": f"{geometry.width}x{geometry.height}",
+                "offset": [geometry.offset_x, geometry.offset_y],
+                "dpi_scale": geometry.dpi_scale,
+                "capture_format": capture.pixel_format,
+            }
+            self.event_log.write("device.health", "设备连接测试完成", ok=not errors, backend_id=backend_id, device_id=device_id)
+            return PreflightResult(not errors, errors, device=device, details=details)
+        except (DeviceBackendError, OSError, RuntimeError, ValueError) as exc:
+            errors.append(str(exc))
+            self.event_log.write("device.health_failed", "设备连接测试失败", backend_id=backend_id, device_id=device_id, error=str(exc))
+            return PreflightResult(False, errors)
+
+    def resolve_target(self, task: MultiRoundTask) -> tuple[ExecutionTarget, list[str]]:
+        errors: list[str] = []
+        target = replace(task.execution_target)
+        if target.selection_mode is SelectionMode.FOLLOW_STARTUP or (not target.backend_id and not target.device_id):
+            settings = self.settings()
+            target.backend_id = settings.startup_backend_id
+            target.device_id = settings.startup_device_id
+        if not target.backend_id:
+            errors.append("未选择育成平台")
+            return target, errors
+        try:
+            backend = self.registry.get(target.backend_id)
+        except DeviceBackendError as exc:
+            errors.append(str(exc))
+            return target, errors
+        descriptor = backend.descriptor
+        target.backend_display_name_snapshot = descriptor.display_name
+        target.device_profile_version = 1
+        if descriptor.backend_status is not BackendStatus.AVAILABLE:
+            errors.append(f"{descriptor.display_name} 接口待接入，当前不能启动任务")
+        if not target.device_id:
+            errors.append("未选择设备")
+            profile = self.device_profiles.get(target.device_id) if target.device_id else None
+            target.device_profile_id = target.device_id
+            target.viewport_profile_id = profile.viewport_profile_id if profile else "default"
+            return target, errors
+        profile = self.device_profiles.get(target.device_id)
+        target.device_profile_id = target.device_id
+        target.viewport_profile_id = profile.viewport_profile_id if profile else "default"
+        devices = {device.device_id: device for device in backend.list_devices()}
+        device = devices.get(target.device_id)
+        if device is not None:
+            target.device_display_name_snapshot = device.display_name
+        elif descriptor.backend_status is BackendStatus.AVAILABLE:
+            errors.append("任务绑定的设备当前不可用")
+        return target, errors
+
+    def preflight(self, task: MultiRoundTask) -> PreflightResult:
+        errors: list[str] = []
+        accounts = {item["account_id"] for item in self.accounts.list()}
+        if task.account_id not in accounts:
+            errors.append("任务账号不存在")
+        if not task.character_id:
+            errors.append("未选择育成马娘")
+        if not task.scenario_id:
+            errors.append("未选择育成剧本")
+        if not task.support_loadout_id:
+            errors.append("未选择支援卡编成")
+        if not task.inheritance_loadout_id:
+            errors.append("未选择继承编成")
+        if task.max_rounds < 1:
+            errors.append("最大轮数必须大于 0")
+        target, target_errors = self.resolve_target(task)
+        errors.extend(target_errors)
+        device: DeviceDescriptor | None = None
+        details: dict[str, Any] = {}
+        if not errors:
+            backend = self.registry.get(target.backend_id)
+            try:
+                device = backend.connect(target.device_id)
+                geometry = backend.get_viewport_geometry()
+                details = {"viewport": f"{geometry.width}x{geometry.height}", "dpi_scale": geometry.dpi_scale}
+            except (DeviceBackendError, OSError, RuntimeError, ValueError) as exc:
+                errors.append(str(exc))
+        result = PreflightResult(not errors, errors, target=target, device=device, details=details)
+        self.event_log.write("task.preflight", "任务预检完成", ok=result.ok, errors=errors, task_id=task.task_id)
+        return result
+
+    def create_task(self, name: str, account_id: str, **values: Any) -> MultiRoundTask:
+        identifier = values.pop("task_id", None) or f"task_{uuid.uuid4().hex[:16]}"
+        task = MultiRoundTask(task_id=identifier, name=name.strip() or "未命名任务", account_id=account_id, **values)
+        self.tasks.save(task)
+        self.event_log.write("task.saved", "已保存多轮任务", task_id=task.task_id, account_id=account_id)
+        return task
+
+    def save_task(self, task: MultiRoundTask) -> None:
+        if not task.task_id:
+            task.task_id = f"task_{uuid.uuid4().hex[:16]}"
+        self.tasks.save(task)
+        self.event_log.write("task.saved", "已保存多轮任务", task_id=task.task_id)
+
+    def add_stamina_item(self, item: StaminaItemStock) -> None:
+        self.stamina_inventory.upsert(item)
+
+    def import_catalog_package(self, path: str | Path, *, confirm: bool = False):
+        package: CatalogPackage = load_catalog_package(path)
+        diff = self.catalog.import_package(package, confirm=confirm)
+        self.event_log.write("catalog.imported", "目录数据包已导入", version=package.version, confirm=confirm)
+        return diff
+
+    def dashboard(self) -> dict[str, Any]:
+        return {
+            "accounts": len(self.accounts.list()),
+            "tasks": len(self.tasks.list()),
+            "pending_runs": len(self.runs.pending()),
+            "catalog_version": self.catalog.active_version(),
+            "catalog_counts": self.catalog.counts(),
+            "data_dir": str(self.paths.root),
+        }

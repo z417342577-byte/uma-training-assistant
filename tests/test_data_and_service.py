@@ -1,0 +1,148 @@
+from __future__ import annotations
+
+import json
+import shutil
+import unittest
+import uuid
+from pathlib import Path
+
+from uma_assistant.data.catalog import load_catalog_package
+from uma_assistant.domain.enums import BackendStatus, SelectionMode
+from uma_assistant.domain.models import (
+    AssistantSettings,
+    ExecutionTarget,
+    MultiRoundTask,
+    StaminaItemRule,
+    StaminaItemStock,
+    StaminaRecoveryPreset,
+)
+from uma_assistant.runtime.paths import AppPaths
+from uma_assistant.service import AppService
+
+
+class DataAndServiceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_path = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        self.temp_path.mkdir(parents=True)
+        self.paths = AppPaths(self.temp_path)
+        self.service = AppService(self.paths)
+        self.account_id = self.service.accounts.create("测试账号")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.temp_path, ignore_errors=True)
+
+    def test_database_initializes_in_data_directory(self) -> None:
+        self.assertTrue(self.paths.database_file.exists())
+        self.assertEqual(self.service.dashboard()["accounts"], 1)
+
+    def test_settings_round_trip(self) -> None:
+        settings = AssistantSettings(
+            startup_backend_id="steam_pc",
+            startup_device_id="steam:1:2",
+            auto_reconnect=False,
+            reconnect_interval_seconds=9,
+        )
+        self.service.save_settings(settings)
+        loaded = self.service.settings()
+        self.assertEqual(loaded.startup_device_id, "steam:1:2")
+        self.assertFalse(loaded.auto_reconnect)
+        self.assertEqual(loaded.reconnect_interval_seconds, 9)
+
+    def test_accounts_are_isolated_in_stamina_inventory(self) -> None:
+        from uma_assistant.domain.models import StaminaItemStock
+
+        other = self.service.accounts.create("另一个账号")
+        self.service.add_stamina_item(StaminaItemStock(self.account_id, "drink", "Drink", 3))
+        self.service.add_stamina_item(StaminaItemStock(other, "drink", "Drink", 9))
+        first = self.service.stamina_inventory.list(self.account_id)
+        second = self.service.stamina_inventory.list(other)
+        self.assertEqual(first[0].quantity, 3)
+        self.assertEqual(second[0].quantity, 9)
+
+    def test_task_round_trip_preserves_stamina_preset(self) -> None:
+        task = MultiRoundTask(
+            task_id="task_roundtrip",
+            name="测试任务",
+            account_id=self.account_id,
+            stamina_recovery_preset=StaminaRecoveryPreset(enabled=True, per_round_limit=2),
+        )
+        self.service.save_task(task)
+        loaded = self.service.tasks.get(task.task_id)
+        self.assertIsNotNone(loaded)
+        self.assertTrue(loaded.stamina_recovery_preset.enabled)
+        self.assertEqual(loaded.stamina_recovery_preset.per_round_limit, 2)
+
+    def test_verified_stamina_use_updates_account_inventory_and_counters(self) -> None:
+        self.service.add_stamina_item(StaminaItemStock(self.account_id, "drink", "Drink", 3))
+        task = MultiRoundTask(
+            task_id="task_stamina",
+            name="体力任务",
+            account_id=self.account_id,
+            stamina_recovery_preset=StaminaRecoveryPreset(
+                enabled=True,
+                items=[StaminaItemRule("drink", "Drink", priority=1)],
+                per_round_limit=1,
+                per_batch_limit=2,
+            ),
+        )
+        self.service.save_task(task)
+        run_id = self.service.runs.create_pending(task, 1, {"test": True})
+        decision = self.service.stamina_workflow.decide(
+            task, run_id, 1, current_stamina=10, shortage_detected=True
+        )
+        pending = self.service.stamina_workflow.begin(task, run_id, 1, decision, stamina_before=10)
+        ok, errors = self.service.stamina_workflow.finish(
+            pending, stamina_after=60, item_quantity_after=2
+        )
+        self.assertTrue(ok, errors)
+        self.assertEqual(self.service.stamina_inventory.list(self.account_id)[0].quantity, 2)
+        self.assertEqual(self.service.stamina_usage.used_counts(task.task_id, 1), (1, 1))
+
+    def test_reserved_backend_blocks_task_start_preflight(self) -> None:
+        task = MultiRoundTask(
+            task_id="task_reserved",
+            name="预留后端",
+            account_id=self.account_id,
+            execution_target=ExecutionTarget(selection_mode=SelectionMode.FIXED, backend_id="mumu_emulator"),
+            character_id="char",
+            scenario_id="scenario",
+            support_loadout_id="support",
+            inheritance_loadout_id="inherit",
+        )
+        result = self.service.preflight(task)
+        self.assertFalse(result.ok)
+        self.assertTrue(any("接口待接入" in error for error in result.errors))
+
+    def test_preflight_requires_core_configuration(self) -> None:
+        task = MultiRoundTask(task_id="t", name="x", account_id=self.account_id)
+        result = self.service.preflight(task)
+        self.assertFalse(result.ok)
+        self.assertTrue(any("育成马娘" in error for error in result.errors))
+
+    def test_catalog_import_requires_confirmation_and_can_rollback(self) -> None:
+        package_path = self.temp_path / "catalog-v1.json"
+        package_path.write_text(
+            json.dumps(
+                {
+                    "version": "2026.12.29.1",
+                    "source": "imported_package",
+                    "items": [
+                        {"internal_id": "skill_1", "canonical_japanese_name": "スキル一", "category": "skill"}
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        package = load_catalog_package(package_path)
+        diff = self.service.catalog.preview(package)
+        self.assertEqual(diff.added, ["skill_1"])
+        with self.assertRaises(ValueError):
+            self.service.catalog.import_package(package, confirm=False)
+        self.service.catalog.import_package(package, confirm=True)
+        self.assertEqual(self.service.catalog.active_version(), "2026.12.29.1")
+        self.assertEqual(self.service.catalog.counts(), {"skill": 1})
+
+
+if __name__ == "__main__":
+    unittest.main()

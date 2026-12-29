@@ -1,0 +1,41 @@
+{
+  "version": "2026.12.29.1",
+  "source": "imported_package",
+  "notes": "示例目录包：正式数据需从网页适配器或游戏内筛选界面扫描生成并人工确认。",
+  "items": [
+    {
+      "internal_id": "skill_example_001",
+      "canonical_japanese_name": "例のスキル",
+      "category": "skill",
+      "aliases": ["Example Skill"],
+      "provenance": [
+        {
+          "source": "manual_seed",
+          "fetched_at": "2026-12-29T00:00:00+00:00",
+          "snapshot_sha256": ""
+        }
+      ],
+      "enabled": true,
+      "metadata": {
+        "base_price": 180,
+        "rarity": "gold"
+      }
+    },
+    {
+      "internal_id": "white_factor_example_001",
+      "canonical_japanese_name": "例の白因子",
+      "category": "white_factor",
+      "aliases": [],
+      "provenance": [
+        {
+          "source": "manual_seed",
+          "fetched_at": "2026-12-29T00:00:00+00:00"
+        }
+      ],
+      "enabled": true,
+      "metadata": {
+        "factor_group": "skill"
+      }
+    }
+  ]
+}

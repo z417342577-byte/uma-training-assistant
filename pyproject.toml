@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uma-training-assistant"
+version = "0.1.0"
+description = "Windows desktop training supervisor for Umamusume Pretty Derby Japanese client"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+vision = [
+  "numpy>=1.26,<2; python_version < '3.13'",
+  "opencv-python-headless>=4.10",
+  "pillow>=10",
+]
+dev = [
+  "pytest>=8",
+  "coverage>=7",
+]
+build = [
+  "pyinstaller>=6.10",
+]
+
+[project.scripts]
+uma-assistant = "uma_assistant.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"

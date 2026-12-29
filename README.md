@@ -1,0 +1,127 @@
+# 赛马娘育成助手
+
+面向《赛马娘 Pretty Derby》日语服的 Windows 桌面育成监督助手。项目以“设备连接、画面识别、资料库、多轮任务、日志与截图回放”为核心，当前仓库是可持续开发的工程首版。
+
+完整产品规格见 [赛马娘育成助手项目方案预览_v0.3.md](赛马娘育成助手项目方案预览_v0.3.md)。
+
+## 当前状态
+
+当前版本为 `0.1.0` 开发版，已经具备可运行的核心工程：
+
+- SQLite 账号隔离、任务版本、体力库存、目录版本、审计事件与 `pending → committed` 运行记录。
+- 可插拔 `DeviceBackend` 注册表及能力模型。
+- Steam PC 的 Win32 窗口发现、客户区捕获、普通坐标归一化、点击、拖动、滚轮、长按和 Unicode 文本输入。
+- DMM、MuMu、Android scrcpy、雷电、ADB 采集、Mac PlayCover 的预留注册槽位。
+- 闹钟技能、结局技能预留、因子评分、赛程冲突、体力恢复道具决策与验证引擎。
+- 事务式运行环境升级、中断恢复、Windows Job Object 辅助类和防 `cv2.pyd` 占用覆盖约束。
+- 轻量引导安装器：发布清单、断点续传、SHA-256、安全解压、暂存目录、自检与版本切换。
+- Tk 桌面界面：总览、多轮任务、设备、体力库存、目录资料库、运行诊断和助手设置。
+
+当前明确尚未完成的部分见 [docs/implementation-status.md](docs/implementation-status.md)。其中最关键的是游戏页面截图标定、OCR/模板识别器和自动育成监督主循环；这些功能不能在缺少真实游戏画面的情况下伪造为“已支持”。
+
+本工作区已通过便携构建脚本生成 `release/` 下的未签名引导 EXE、安装 EXE、卸载内嵌资源、23.7 MB 运行时包、发布清单和 SHA-256；已在隔离目录完成安装、运行环境下载校验、切换、账户创建和卸载的端到端验收。
+
+## 平台状态
+
+| 平台 / 连接方式 | 当前状态 |
+|---|---|
+| Steam PC | 已实现 Win32 基础后端；页面级自动操作等待识别器标定 |
+| Windows · DMM | 已注册为预留接口，可出现在设置页，不能启动任务 |
+| MuMu 模拟器 | 已注册为预留接口，可出现在设置页，不能启动任务 |
+| Android scrcpy、雷电、ADB、Mac PlayCover | 仅保留扩展槽位 |
+
+预留后端不会返回伪造设备，也不能被保存为有效启动目标。
+
+## 运行环境
+
+- Python 3.10 及以上。
+- 首版桌面界面与核心逻辑只使用 Python 标准库，可在 Windows 10/11 x64 直接运行。
+- 视觉相关可选依赖定义在 `pyproject.toml` 的 `vision` extra 中。
+- 打包依赖定义在 `build` extra 中。
+
+开发环境启动桌面应用：
+
+```powershell
+$env:PYTHONPATH = "$PWD\src"
+.\venv\Scripts\python.exe -m uma_assistant
+```
+
+没有现成虚拟环境时：
+
+```powershell
+python -m venv .venv
+$env:PYTHONPATH = "$PWD\src"
+.\venv\Scripts\python.exe -m uma_assistant
+```
+
+## 命令行
+
+```powershell
+$env:PYTHONPATH = "$PWD\src"
+.\venv\Scripts\python.exe -m uma_assistant doctor
+.\venv\Scripts\python.exe -m uma_assistant devices
+.\venv\Scripts\python.exe -m uma_assistant scan-devices steam_pc
+.\venv\Scripts\python.exe -m uma_assistant accounts add "测试账号"
+.\venv\Scripts\python.exe -m uma_assistant catalog status
+```
+
+目录数据包示例位于 [docs/catalog-package-example.json](docs/catalog-package-example.json)。导入必须先生成差异预览并显式确认。
+
+## 测试
+
+```powershell
+.\scripts\verify.ps1
+```
+
+或直接运行：
+
+```powershell
+$env:PYTHONPATH = "$PWD\src"
+.\venv\Scripts\python.exe -X utf8 -m unittest discover -s tests -v
+```
+
+## 桌面封包与发布
+
+构建脚本位于 `scripts/build_release.ps1`，要求 `uv`、PyInstaller 和 NSIS：
+
+```powershell
+.\scripts\build_release.ps1 `
+  -Version 0.1.0 `
+  -BaseUrl "https://github.com/OWNER/REPO/releases/download/v0.1.0" `
+  -ManifestUrl "https://github.com/OWNER/REPO/releases/download/v0.1.0/release-manifest.json"
+```
+
+构建结果包括：
+
+- `dist/bootstrap/uma-bootstrap.exe`：轻量引导程序。
+- `dist/uma_assistant/uma-assistant.exe`：完整应用目录。
+- `release/app-runtime-0.1.0.zip`：运行时组件包。
+- `release/release-manifest.json`：下载与校验清单。
+- `release/SHA256SUMS.txt`：发布校验和。
+- `release/UmaTrainingAssistant-Setup-0.1.0-x64.exe`：NSIS 安装器，需安装 NSIS 并配置正式下载地址后构建。
+
+正式公开版本还应配置 Authenticode 签名。未签名安装包可能触发 Windows SmartScreen 提示。
+
+在只有 Windows .NET Framework 编译器与一份 CPython 3.10 运行时目录的机器上，也可生成可直接下载的便携运行时包和原生 C# 安装器：
+
+```powershell
+.\scripts\build_portable_release.ps1 -PythonHome "C:\Path\To\Python310" -Version "0.1.0"
+```
+
+该路径会把 Python 运行时、应用源码、清单、引导程序、安装程序和卸载程序写入 `release/`。正式发布前仍需把清单中的默认下载地址替换为实际 GitHub Releases 地址并完成代码签名。
+
+## 数据与安全
+
+默认用户数据目录：
+
+```text
+%LOCALAPPDATA%\UmaTrainingAssistant
+```
+
+也可通过 `UMA_ASSISTANT_DATA_DIR` 重定向。版本库已排除虚拟环境、数据库、日志、截图、报告、凭据、缓存、构建物和本地安装包。
+
+账号数据不会跨账号混用。真实游戏账号密码、验证码、Cookie 和截图不要提交到仓库。
+
+## 仓库
+
+本地 Git 仓库已初始化。项目功能、测试和打包验收完成后再创建 GitHub 远程仓库并推送；当前尚未配置远程地址。
