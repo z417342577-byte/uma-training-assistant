@@ -177,6 +177,7 @@ class AssistantSettings:
     scan_navigation_probes: int = 6
     scan_navigation_retries: int = 3
     scan_wait_seconds: float = 1.2
+    scan_max_tokens: int = 1600
 
 
 @dataclass(slots=True)

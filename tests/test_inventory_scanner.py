@@ -237,6 +237,29 @@ class InventoryScannerTests(unittest.TestCase):
         self.assertIn("本地图标指纹库相似记录", llm.calls[0]["user_prompt"])
         self.assertEqual(result.records[0]["metadata"]["local_fingerprint_match"]["key"], "support:acc:known")
 
+    def test_support_scan_raises_token_budget_after_length_truncation(self) -> None:
+        backend = FakeBackend()
+        card = {
+            "page_type": "support_card_detail",
+            "support_card": {"display_name": "[重试卡] チーム", "rarity": "SSR", "card_type": "速度"},
+        }
+        llm = FakeSequenceLlm(
+            [
+                LlmError("视觉大模型输出达到 max_tokens=1600 上限并被截断（finish_reason=length）"),
+                card,
+                card,
+            ]
+        )
+        result = VisionInventoryScanner(
+            llm,
+            settle_seconds=0,
+            max_tokens=1600,
+            parse_attempts=2,
+        ).scan("support_cards", "acc_1", backend, self.root / "screens")
+        self.assertEqual(len(result.records), 1)
+        self.assertEqual(llm.calls[0]["max_tokens"], 1600)
+        self.assertEqual(llm.calls[1]["max_tokens"], 3200)
+
     def test_confirmed_scan_result_imports_into_account_library(self) -> None:
         service = AppService(AppPaths(self.root / "app"), bundled_catalog_path=self.root / "missing.json")
         account_id = service.accounts.create("扫描账号")

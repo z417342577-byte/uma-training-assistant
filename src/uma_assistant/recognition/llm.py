@@ -132,6 +132,8 @@ class VisionLlmClient:
         response_snippet: str = "",
         error: str = "",
         usage: dict[str, Any] | None = None,
+        finish_reason: str = "",
+        reasoning_chars: int = 0,
     ) -> None:
         if self.trace_callback is None:
             return
@@ -149,6 +151,8 @@ class VisionLlmClient:
                     "error": error[:500],
                     "prompt_tokens": int(usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0),
                     "completion_tokens": int(usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0),
+                    "finish_reason": finish_reason,
+                    "reasoning_chars": int(reasoning_chars),
                 }
             )
         except Exception:
@@ -251,7 +255,11 @@ class VisionLlmClient:
             usage = data.get("usage", {}) if isinstance(data, dict) else {}
             usage = usage if isinstance(usage, dict) else {}
             try:
-                content = data["choices"][0]["message"]["content"]
+                choice = data["choices"][0]
+                message = choice["message"]
+                content = message.get("content", "")
+                reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
+                finish_reason = str(choice.get("finish_reason") or "")
             except (KeyError, IndexError, TypeError) as exc:
                 last_error = "视觉大模型响应缺少 message.content"
                 self._record_usage(usage, success=False, error=last_error)
@@ -266,6 +274,9 @@ class VisionLlmClient:
                     time.sleep(0.6 * (attempt + 1))
                     continue
                 raise LlmError(last_error) from exc
+            if content is None:
+                content = ""
+            reasoning_chars = len(reasoning) if isinstance(reasoning, str) else len(str(reasoning))
             if isinstance(content, dict):
                 value = content
                 text = json.dumps(content, ensure_ascii=False)
@@ -281,6 +292,8 @@ class VisionLlmClient:
                         success=False,
                         error=last_error,
                         usage=usage,
+                        finish_reason=finish_reason,
+                        reasoning_chars=reasoning_chars,
                     )
                     if attempt + 1 < total_attempts:
                         time.sleep(0.6 * (attempt + 1))
@@ -296,10 +309,24 @@ class VisionLlmClient:
                     success=True,
                     response_snippet=text,
                     usage=usage,
+                    finish_reason=finish_reason,
+                    reasoning_chars=reasoning_chars,
                 )
                 return value
             snippet = re.sub(r"\s+", " ", text)[:220]
-            last_error = f"视觉大模型没有返回 JSON 对象；原始响应片段：{snippet or '（空）'}"
+            if finish_reason == "length":
+                last_error = (
+                    f"视觉大模型输出达到 max_tokens={max_tokens if max_tokens is not None else '未设置'} 上限并被截断"
+                    f"（finish_reason=length，reasoning_chars={reasoning_chars}）；"
+                    "请提高“最大输出 tokens”或改用非推理模型"
+                )
+            elif not snippet and reasoning_chars:
+                last_error = (
+                    f"视觉大模型返回空 content（finish_reason={finish_reason or 'unknown'}，"
+                    f"reasoning_chars={reasoning_chars}）；请提高“最大输出 tokens”或改用非推理模型"
+                )
+            else:
+                last_error = f"视觉大模型没有返回 JSON 对象；原始响应片段：{snippet or '（空）'}"
             self._record_usage(usage, success=False, error=last_error)
             self._record_trace(
                 attempt=attempt,
@@ -308,6 +335,8 @@ class VisionLlmClient:
                 response_snippet=text,
                 error=last_error,
                 usage=usage,
+                finish_reason=finish_reason,
+                reasoning_chars=reasoning_chars,
             )
             if attempt + 1 < total_attempts:
                 time.sleep(0.6 * (attempt + 1))

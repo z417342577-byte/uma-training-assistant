@@ -84,6 +84,7 @@ class VisionInventoryScanner:
         control=None,
         fingerprint_index=None,
         display_mode: str = "landscape",
+        max_tokens: int = 1600,
     ) -> None:
         self.llm_client = llm_client
         self.max_screens = max(1, int(max_screens))
@@ -100,6 +101,7 @@ class VisionInventoryScanner:
         self.control = control
         self.fingerprint_index = fingerprint_index
         self.display_mode = normalize_display_mode(display_mode)
+        self.max_tokens = min(8192, max(256, int(max_tokens)))
         if self.display_mode == "portrait" and self.ui_pack is None:
             raise InventoryScanError(
                 f"缺少已标定的{display_mode_label(self.display_mode)} UI 素材包，已取消扫描"
@@ -483,6 +485,7 @@ class VisionInventoryScanner:
         normalized_ocr = normalize_ocr_marks(ocr_text)
         ocr_is_detail = classify_uma_page(ocr_text) == "support_card_detail" or is_support_detail_text(normalized_ocr)
         last_error = "模型没有返回可用的支援卡对象"
+        request_max_tokens = self.max_tokens
         for attempt in range(self.parse_attempts):
             self._checkpoint(f"support_detail:llm:{index + 1}:{attempt + 1}")
             retry_note = ""
@@ -498,13 +501,15 @@ class VisionInventoryScanner:
                     crop,
                     system_prompt=system_prompt,
                     user_prompt=detail_user_prompt,
-                    max_tokens=700,
+                    max_tokens=request_max_tokens,
                     attempts=1,
                 )
             except Exception as exc:
                 if isinstance(exc, RunStopped):
                     raise
                 last_error = str(exc)
+                if "达到 max_tokens" in last_error:
+                    request_max_tokens = min(4096, max(request_max_tokens * 2, request_max_tokens + 400))
                 self._event(
                     "inventory_scan.parse_retry",
                     "支援卡详情模型解析失败，准备重试",

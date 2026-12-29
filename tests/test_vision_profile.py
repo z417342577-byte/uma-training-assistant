@@ -7,7 +7,7 @@ import shutil
 from pathlib import Path
 from unittest.mock import patch
 
-from uma_assistant.recognition.llm import VisionLlmClient, extract_json_object
+from uma_assistant.recognition.llm import LlmError, VisionLlmClient, extract_json_object
 from uma_assistant.recognition.profile import ProfileOcrReader, ProfileReadResult, VisionProfileInterpreter
 from uma_assistant.recognition.windows_ocr import OcrLine, OcrResult, OcrWord
 
@@ -49,6 +49,49 @@ class FakeLlmClient:
 
 
 class VisionProfileTests(unittest.TestCase):
+    def test_llm_client_reports_length_truncation_with_reasoning_tokens(self) -> None:
+        root = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        root.mkdir(parents=True)
+        image = root / "screen.png"
+        image.write_bytes(b"fake-png")
+        traces = []
+        response = {
+            "choices": [
+                {
+                    "finish_reason": "length",
+                    "message": {"content": "", "reasoning_content": "still reasoning"},
+                }
+            ],
+            "usage": {"prompt_tokens": 900, "completion_tokens": 700},
+        }
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return json.dumps(response).encode("utf-8")
+
+        try:
+            client = VisionLlmClient(
+                base_url="https://llm.example.invalid/v1",
+                model="deepseek-flash",
+                api_key="test-key",
+                trace_callback=traces.append,
+            )
+            with patch("urllib.request.urlopen", return_value=Response()):
+                with self.assertRaises(LlmError) as context:
+                    client.complete_json(image, system_prompt="x", user_prompt="y", max_tokens=700)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+        self.assertIn("max_tokens=700", str(context.exception))
+        self.assertIn("finish_reason=length", str(context.exception))
+        self.assertEqual(traces[0]["finish_reason"], "length")
+        self.assertEqual(traces[0]["reasoning_chars"], len("still reasoning"))
+
     def test_json_extractor_handles_fences_and_trailing_text(self) -> None:
         text = 'prefix\n```json\n{"page_type":"support_card_detail","support_card":{"display_name":"[卡] チーム"}}\n```\ntrailing'
         value = extract_json_object(text)

@@ -1890,7 +1890,7 @@ class SettingsPage(BasePage):
                 "llm_base_url", "llm_model", "llm_api_key_env", "llm_timeout", "api_key_input",
                 "scan_parse_attempts", "scan_page_retries", "scan_consecutive_failures",
                 "scan_navigation_probes", "scan_navigation_retries", "scan_wait_seconds",
-                "display_mode",
+                "scan_max_tokens", "display_mode",
             )
         }
         self.auto_reconnect = tk.BooleanVar(value=True)
@@ -1987,6 +1987,7 @@ class SettingsPage(BasePage):
             ("页面识别探测", "scan_navigation_probes"),
             ("导航点击重试", "scan_navigation_retries"),
             ("扫描等待秒", "scan_wait_seconds"),
+            ("最大输出 tokens", "scan_max_tokens"),
         ]
         for index, (label, key) in enumerate(stability_fields):
             column = (index % 3) * 2
@@ -2071,6 +2072,7 @@ class SettingsPage(BasePage):
         self.vars["scan_navigation_probes"].set(str(settings.scan_navigation_probes))
         self.vars["scan_navigation_retries"].set(str(settings.scan_navigation_retries))
         self.vars["scan_wait_seconds"].set(str(settings.scan_wait_seconds))
+        self.vars["scan_max_tokens"].set(str(settings.scan_max_tokens))
         self.vars["api_key_input"].set("")
         self.auto_reconnect.set(settings.auto_reconnect)
         self.llm_scan_enabled.set(settings.llm_scan_enabled)
@@ -2121,6 +2123,9 @@ class SettingsPage(BasePage):
                 )
                 settings.scan_wait_seconds = min(
                     10.0, max(0.1, float(self.vars["scan_wait_seconds"].get() or "1.2"))
+                )
+                settings.scan_max_tokens = min(
+                    8192, max(256, int(self.vars["scan_max_tokens"].get() or "1600"))
                 )
             if section in {"game", "ai"}:
                 backend_id = self.backend_map.get(self.vars["backend"].get(), "")

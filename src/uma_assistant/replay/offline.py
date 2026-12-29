@@ -118,6 +118,7 @@ def replay_support_detail_recognition(
     ocr_engine=None,
     ui_pack=None,
     display_mode: str = "landscape",
+    max_tokens: int = 1600,
     output_path: str | Path | None = None,
     parse_attempts: int = 3,
     max_frames: int = 300,
@@ -130,6 +131,7 @@ def replay_support_detail_recognition(
         ocr_engine=ocr,
         ui_pack=ui_pack,
         display_mode=display_mode,
+        max_tokens=max_tokens,
         parse_attempts=max(1, int(parse_attempts)),
     )
     detail_crop = scanner._box("support_detail.crop", SUPPORT_DETAIL_CROP)
@@ -164,7 +166,7 @@ def replay_support_detail_recognition(
                         crop_path,
                         system_prompt=system_prompt,
                         user_prompt=prompt,
-                        max_tokens=700,
+                        max_tokens=max_tokens,
                         attempts=1,
                     )
                 except Exception as exc:

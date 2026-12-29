@@ -988,6 +988,7 @@ class AppService:
                 control=control,
                 fingerprint_index=self.visual_fingerprint_index(),
                 display_mode=display_mode,
+                max_tokens=settings.scan_max_tokens,
             )
             self.event_log.write(
                 "inventory_scan.started",
@@ -995,6 +996,7 @@ class AppService:
                 scan_type=scan_type,
                 account_id=account_id,
                 display_mode=display_mode,
+                max_tokens=settings.scan_max_tokens,
             )
             result = scanner.scan(scan_type, account_id, backend, self.paths.screenshots_dir)
             self.event_log.write(
@@ -1136,6 +1138,7 @@ class AppService:
                 control=control,
                 fingerprint_index=self.visual_fingerprint_index(),
                 display_mode=display_mode,
+                max_tokens=settings.scan_max_tokens,
             )
             result = scanner.scan("support_cards", account_id, backend, self.paths.screenshots_dir)
             self.event_log.write(
@@ -1280,6 +1283,7 @@ class AppService:
             self.create_llm_client(purpose="offline_support_detail_replay"),
             ui_pack=self.ui_pack(),
             display_mode=settings.display_mode,
+            max_tokens=settings.scan_max_tokens,
             output_path=output,
             parse_attempts=settings.scan_parse_attempts,
         )
