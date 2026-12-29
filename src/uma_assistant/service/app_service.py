@@ -22,7 +22,8 @@ from uma_assistant.data.repositories import (
     StaminaUsageRepository,
     TaskRepository,
 )
-from uma_assistant.devices.base import DeviceBackendError
+from uma_assistant.devices.base import DeviceBackendError, NormalizedPoint
+from uma_assistant.devices.click_actions import ClickExecutionResult, GameClickExecutor
 from uma_assistant.devices.registry import DeviceRegistry, build_default_registry
 from uma_assistant.domain.enums import BackendStatus, SelectionMode
 from uma_assistant.domain.models import (
@@ -104,6 +105,27 @@ class AppService:
                 except UiPackError:
                     continue
         return self._ui_pack_cache
+
+    def task_click_executor(self, task: MultiRoundTask | None = None, *, settle_seconds: float = 0.25) -> GameClickExecutor:
+        task = task or self.active_task()
+        if task is None:
+            raise ValueError("当前没有运行中的任务")
+        target, errors = self.resolve_target(task)
+        if errors:
+            raise DeviceBackendError("；".join(errors))
+        backend = self.registry.get(target.backend_id)
+        backend.connect(target.device_id)
+        return GameClickExecutor(
+            backend,
+            self.paths.screenshots_dir,
+            event_log=self.event_log,
+            task_id=task.task_id,
+            settle_seconds=settle_seconds,
+        )
+
+    def execute_task_click(self, action_id: str, point: NormalizedPoint, *, label: str = "") -> ClickExecutionResult:
+        executor = self.task_click_executor()
+        return executor.click(point, action_id=action_id, label=label or action_id)
 
     def _seed_bundled_catalog(self, explicit_path: str | Path | None) -> None:
         if self.catalog.active_version() is not None:
@@ -437,6 +459,28 @@ class AppService:
             )
         return ProfileOcrReader(WindowsOcrEngine(), interpreter)
 
+    def open_profile_and_read(self):
+        from uma_assistant.workflows.account_identification import AccountIdentificationWorkflow
+
+        settings = self.settings()
+        if not settings.startup_backend_id or not settings.startup_device_id:
+            raise ValueError("请先在设备连接页选择启动设备")
+        backend = self.registry.get(settings.startup_backend_id)
+        backend.connect(settings.startup_device_id)
+        task = self.active_task()
+        executor = GameClickExecutor(
+            backend,
+            self.paths.screenshots_dir,
+            event_log=self.event_log,
+            task_id=task.task_id if task else "",
+            settle_seconds=0.25,
+        )
+        workflow = AccountIdentificationWorkflow(self.account_profile_reader(), click_executor=executor)
+        try:
+            return workflow.read_current_or_open_profile(backend, self.paths.screenshots_dir)
+        finally:
+            executor.restore_window_position()
+
     def save_llm_api_key(self, api_key: str) -> None:
         self.secret_store.set("llm_api_key", api_key.strip())
         self.event_log.write("llm.key_saved", "已保存或清除模型 API Key", saved=bool(api_key.strip()))
@@ -563,15 +607,27 @@ class AppService:
         backend.connect(settings.startup_device_id)
         client = self.create_llm_client(purpose=f"library_scan_{scan_type}")
         effective_max_screens = 600 if scan_type == "support_cards" else max_screens
+        active_task = self.active_task()
+        executor = GameClickExecutor(
+            backend,
+            self.paths.screenshots_dir,
+            event_log=self.event_log,
+            task_id=active_task.task_id if active_task else "",
+            settle_seconds=0.25,
+        )
         scanner = VisionInventoryScanner(
             client,
             max_screens=effective_max_screens,
             model_name=settings.llm_model,
             ocr_engine=WindowsOcrEngine(),
             ui_pack=self.ui_pack(),
+            click_executor=executor,
         )
         self.event_log.write("inventory_scan.started", "库存只读扫描开始", scan_type=scan_type, account_id=account_id)
-        result = scanner.scan(scan_type, account_id, backend, self.paths.screenshots_dir)
+        try:
+            result = scanner.scan(scan_type, account_id, backend, self.paths.screenshots_dir)
+        finally:
+            executor.restore_window_position()
         self.event_log.write(
             "inventory_scan.completed",
             "库存只读扫描完成",

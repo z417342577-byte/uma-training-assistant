@@ -71,6 +71,7 @@ class VisionInventoryScanner:
         model_name: str = "",
         ocr_engine=None,
         ui_pack=None,
+        click_executor=None,
     ) -> None:
         self.llm_client = llm_client
         self.max_screens = max(1, int(max_screens))
@@ -79,12 +80,20 @@ class VisionInventoryScanner:
         self.model_name = model_name
         self.ocr_engine = ocr_engine
         self.ui_pack = ui_pack
+        self.click_executor = click_executor
 
     def _point(self, name: str, default: tuple[float, float]) -> NormalizedPoint:
         if self.ui_pack is not None:
             x, y = self.ui_pack.point(name, default)
             return NormalizedPoint(x, y)
         return NormalizedPoint(*default)
+
+    def _click(self, backend, name: str, default: tuple[float, float], label: str, expected_page: str = "") -> None:
+        point = self._point(name, default)
+        if self.click_executor is not None:
+            self.click_executor.click(point, action_id=name, label=label, expected_page=expected_page)
+        else:
+            backend.tap(point)
 
     @staticmethod
     def _int(value: Any, default: int = 0) -> int:
@@ -353,7 +362,7 @@ class VisionInventoryScanner:
         seen: set[str] = set()
         opened = False
         try:
-            backend.tap(self._point("support_list.first_card", (SUPPORT_FIRST_CARD_TARGET.x, SUPPORT_FIRST_CARD_TARGET.y)))
+            self._click(backend, "support_list.first_card", (SUPPORT_FIRST_CARD_TARGET.x, SUPPORT_FIRST_CARD_TARGET.y), "点击支援卡列表首张卡", "support_card_list")
             time.sleep(self.settle_seconds)
             for index in range(self.max_screens):
                 captured = backend.capture_game_viewport()
@@ -400,12 +409,12 @@ class VisionInventoryScanner:
                 if index + 1 >= self.max_screens:
                     result.stopped_reason = "max_cards"
                     break
-                backend.tap(self._point("support_detail.next_arrow", (SUPPORT_NEXT_ARROW_TARGET.x, SUPPORT_NEXT_ARROW_TARGET.y)))
+                self._click(backend, "support_detail.next_arrow", (SUPPORT_NEXT_ARROW_TARGET.x, SUPPORT_NEXT_ARROW_TARGET.y), "点击支援卡详情下一张", "support_card_detail")
                 time.sleep(self.settle_seconds)
         finally:
             if opened:
                 try:
-                    backend.tap(self._point("support_detail.close", (SUPPORT_DETAIL_CLOSE_TARGET.x, SUPPORT_DETAIL_CLOSE_TARGET.y)))
+                    self._click(backend, "support_detail.close", (SUPPORT_DETAIL_CLOSE_TARGET.x, SUPPORT_DETAIL_CLOSE_TARGET.y), "关闭支援卡详情页", "support_card_detail")
                     time.sleep(min(self.settle_seconds, 0.8))
                 except Exception as exc:
                     result.warnings.append(f"关闭支援卡详情页失败：{exc}")

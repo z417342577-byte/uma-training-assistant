@@ -20,6 +20,8 @@ else:  # pragma: no cover - allows importing the package on non-Windows CI
 PW_CLIENTONLY = 0x00000001
 PW_RENDERFULLCONTENT = 0x00000002
 SW_RESTORE = 9
+SW_SHOW = 5
+GA_ROOT = 2
 SRCCOPY = 0x00CC0020
 DIB_RGB_COLORS = 0
 BI_RGB = 0
@@ -30,6 +32,21 @@ MOUSEEVENTF_LEFTUP = 0x0004
 MOUSEEVENTF_WHEEL = 0x0800
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_NOREDRAW = 0x0008
+SWP_NOACTIVATE = 0x0010
+SWP_NOCOPYBITS = 0x0100
+SWP_NOOWNERZORDER = 0x0200
+SWP_NOSENDCHANGING = 0x0400
+WM_ACTIVATE = 0x0006
+WA_ACTIVE = 1
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+WM_MOUSEWHEEL = 0x020A
+MK_LBUTTON = 0x0001
 
 
 class RECT(ctypes.Structure):
@@ -138,6 +155,24 @@ def _configure_win32() -> None:
     user32.PrintWindow.restype = wt.BOOL
     user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
     user32.SetForegroundWindow.argtypes = [wt.HWND]
+    user32.BringWindowToTop.argtypes = [wt.HWND]
+    user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
+    user32.SetWindowPos.restype = wt.BOOL
+    user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(RECT)]
+    user32.GetWindowRect.restype = wt.BOOL
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
+    user32.GetCursorPos.restype = wt.BOOL
+    user32.GetForegroundWindow.restype = wt.HWND
+    user32.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]
+    user32.FindWindowW.restype = wt.HWND
+    user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    user32.PostMessageW.restype = wt.BOOL
+    user32.IsHungAppWindow.argtypes = [wt.HWND]
+    user32.IsHungAppWindow.restype = wt.BOOL
+    user32.WindowFromPoint.argtypes = [POINT]
+    user32.WindowFromPoint.restype = wt.HWND
+    user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+    user32.GetAncestor.restype = wt.HWND
     user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
     user32.mouse_event.argtypes = [wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t]
     user32.SendInput.argtypes = [wt.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
@@ -163,6 +198,10 @@ def _configure_win32() -> None:
 
 
 if IS_WINDOWS:
+    try:
+        user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except (AttributeError, OSError):
+        pass
     _configure_win32()
 
 
@@ -256,6 +295,57 @@ def client_to_screen(hwnd: int, x: int, y: int) -> tuple[int, int]:
     return point.x, point.y
 
 
+def window_rect(hwnd: int) -> tuple[int, int, int, int]:
+    if not IS_WINDOWS:
+        raise RuntimeError("Win32 仅在 Windows 可用")
+    rect = RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        raise OSError(ctypes.get_last_error(), "GetWindowRect failed")
+    return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+
+
+def move_window(hwnd: int, x: int, y: int, width: int, height: int) -> None:
+    if not IS_WINDOWS:
+        raise RuntimeError("Win32 仅在 Windows 可用")
+    flags = SWP_NOREDRAW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS | SWP_NOSENDCHANGING | SWP_NOOWNERZORDER
+    if not user32.SetWindowPos(hwnd, None, int(x), int(y), int(width), int(height), flags):
+        raise OSError(ctypes.get_last_error(), "SetWindowPos failed")
+
+
+def cursor_pos() -> tuple[int, int]:
+    if not IS_WINDOWS:
+        raise RuntimeError("Win32 仅在 Windows 可用")
+    point = POINT()
+    if not user32.GetCursorPos(ctypes.byref(point)):
+        raise OSError(ctypes.get_last_error(), "GetCursorPos failed")
+    return point.x, point.y
+
+
+def post_message(hwnd: int, message: int, wparam: int, lparam: int) -> None:
+    if not IS_WINDOWS:
+        raise RuntimeError("Win32 仅在 Windows 可用")
+    if not user32.PostMessageW(hwnd, message, wparam, lparam):
+        raise OSError(ctypes.get_last_error(), "PostMessageW failed")
+
+
+def is_foreground(hwnd: int) -> bool:
+    return bool(IS_WINDOWS and int(user32.GetForegroundWindow() or 0) == int(hwnd))
+
+
+def release_foreground(hwnd: int) -> bool:
+    if not IS_WINDOWS:
+        return True
+    tray = user32.FindWindowW("Shell_TrayWnd", None)
+    if tray:
+        user32.SetForegroundWindow(tray)
+    time.sleep(0.06)
+    return not is_foreground(hwnd)
+
+
+def is_hung(hwnd: int) -> bool:
+    return bool(IS_WINDOWS and user32.IsHungAppWindow(hwnd))
+
+
 def capture_client_bgra(hwnd: int) -> tuple[int, int, bytes]:
     if not IS_WINDOWS:
         raise RuntimeError("Win32 仅在 Windows 可用")
@@ -300,8 +390,32 @@ def restore_and_focus_window(hwnd: int) -> None:
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, SW_RESTORE)
         time.sleep(0.2)
+    else:
+        user32.ShowWindow(hwnd, SW_SHOW)
+    user32.BringWindowToTop(hwnd)
     user32.SetForegroundWindow(hwnd)
-    time.sleep(0.1)
+    time.sleep(0.12)
+
+
+def window_at_point(x: int, y: int) -> int:
+    if not IS_WINDOWS:
+        return 0
+    return int(user32.WindowFromPoint(POINT(int(x), int(y))) or 0)
+
+
+def root_window(hwnd: int) -> int:
+    if not IS_WINDOWS or not hwnd:
+        return 0
+    return int(user32.GetAncestor(hwnd, GA_ROOT) or hwnd)
+
+
+def point_targets_window(hwnd: int, x: int, y: int) -> bool:
+    if not IS_WINDOWS or not hwnd:
+        return False
+    hit = window_at_point(x, y)
+    if not hit:
+        return False
+    return root_window(hit) == root_window(hwnd)
 
 
 def mouse_down() -> None:

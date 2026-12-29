@@ -1406,15 +1406,8 @@ class RuntimePage(BasePage):
             messagebox.showerror("刷新画面失败", str(exc), parent=self)
 
     def _open_profile_and_read(self) -> None:
-        settings = self.service.settings()
-        if not settings.startup_backend_id or not settings.startup_device_id:
-            messagebox.showwarning("没有设备", "请先在设备连接页选择启动设备。", parent=self)
-            return
         try:
-            backend = self.service.registry.get(settings.startup_backend_id)
-            backend.connect(settings.startup_device_id)
-            workflow = AccountIdentificationWorkflow(self.service.account_profile_reader())
-            captured = workflow.read_current_or_open_profile(backend, self.service.paths.screenshots_dir)
+            captured = self.service.open_profile_and_read()
         except Exception as exc:
             self.service.event_log.write("account_identification.failed", "账号资料页识别失败", error=str(exc))
             messagebox.showerror("资料页识别失败", str(exc), parent=self)

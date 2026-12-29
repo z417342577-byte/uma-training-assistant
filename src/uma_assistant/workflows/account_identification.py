@@ -52,8 +52,20 @@ class AccountProfileCaptureResult:
 
 
 class AccountIdentificationWorkflow:
-    def __init__(self, reader: ProfileOcrReader | None = None) -> None:
+    def __init__(self, reader: ProfileOcrReader | None = None, click_executor=None) -> None:
         self.reader = reader or ProfileOcrReader()
+        self.click_executor = click_executor
+
+    def _click_profile_button(self, backend) -> None:
+        if self.click_executor is not None:
+            self.click_executor.click(
+                PROFILE_MENU_BUTTON,
+                action_id="account.open_profile",
+                label="点击“プロフィール/トレーナー名刺”打开资料页",
+                expected_page="home_menu",
+            )
+        else:
+            backend.tap(PROFILE_MENU_BUTTON)
 
     def read_current_or_open_profile(self, backend, screenshots_dir: str | Path) -> AccountProfileCaptureResult:
         directory = Path(screenshots_dir)
@@ -66,7 +78,7 @@ class AccountIdentificationWorkflow:
         if first_read.page != "menu":
             return AccountProfileCaptureResult(first_read, False, images)
 
-        backend.tap(PROFILE_MENU_BUTTON)
+        self._click_profile_button(backend)
         time.sleep(1.2)
         second_capture = backend.capture_game_viewport()
         second_path = save_bgra_bmp(directory / "account-identification-profile.bmp", second_capture)
