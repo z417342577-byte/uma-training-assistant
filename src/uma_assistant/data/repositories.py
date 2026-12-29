@@ -63,19 +63,33 @@ class AccountRepository:
     def __init__(self, database: Database) -> None:
         self.database = database
 
-    def create(self, display_name: str, platform_hint: str = "", notes: str = "", account_id: str | None = None) -> str:
+    def create(
+        self,
+        display_name: str,
+        platform_hint: str = "",
+        notes: str = "",
+        account_id: str | None = None,
+        trainer_id: str = "",
+        trainer_name: str = "",
+    ) -> str:
         display_name = display_name.strip()
         if not display_name:
             raise ValueError("账号名称不能为空")
+        trainer_id = "".join(char for char in trainer_id if char.isdigit())
+        trainer_name = trainer_name.strip() or display_name
+        if trainer_id:
+            existing = self.find_by_trainer_id(trainer_id)
+            if existing:
+                raise ValueError(f"训练员 ID 已绑定账号：{existing['display_name']}")
         identifier = account_id or f"acc_{uuid.uuid4().hex[:16]}"
         now = _iso()
         with self.database.transaction() as connection:
             connection.execute(
                 """
-                INSERT INTO accounts(account_id, display_name, platform_hint, notes, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO accounts(account_id, display_name, trainer_id, trainer_name, platform_hint, notes, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (identifier, display_name, platform_hint, notes, now, now),
+                (identifier, display_name, trainer_id, trainer_name, platform_hint, notes, now, now),
             )
         return identifier
 
@@ -87,6 +101,39 @@ class AccountRepository:
     def delete(self, account_id: str) -> None:
         with self.database.transaction() as connection:
             connection.execute("DELETE FROM accounts WHERE account_id = ?", (account_id,))
+
+    def find_by_trainer_id(self, trainer_id: str) -> dict | None:
+        normalized = "".join(char for char in trainer_id if char.isdigit())
+        if not normalized:
+            return None
+        with self.database.connection() as connection:
+            row = connection.execute("SELECT * FROM accounts WHERE trainer_id = ?", (normalized,)).fetchone()
+        return dict(row) if row else None
+
+    def find_by_trainer_name(self, trainer_name: str) -> list[dict]:
+        normalized = trainer_name.strip()
+        if not normalized:
+            return []
+        with self.database.connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM accounts WHERE trainer_name = ? OR display_name = ? ORDER BY created_at",
+                (normalized, normalized),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def bind_trainer_identity(self, account_id: str, trainer_id: str, trainer_name: str) -> None:
+        normalized_id = "".join(char for char in trainer_id if char.isdigit())
+        normalized_name = trainer_name.strip()
+        if not normalized_id or not normalized_name:
+            raise ValueError("训练员 ID 和昵称不能为空")
+        existing = self.find_by_trainer_id(normalized_id)
+        if existing and existing["account_id"] != account_id:
+            raise ValueError(f"训练员 ID 已绑定账号：{existing['display_name']}")
+        with self.database.transaction() as connection:
+            connection.execute(
+                "UPDATE accounts SET trainer_id = ?, trainer_name = ?, updated_at = ? WHERE account_id = ?",
+                (normalized_id, normalized_name, _iso(), account_id),
+            )
 
 
 class DeviceProfileRepository:
@@ -155,6 +202,13 @@ class TaskRepository:
     def delete(self, task_id: str) -> None:
         with self.database.transaction() as connection:
             connection.execute("DELETE FROM tasks WHERE task_id = ?", (task_id,))
+
+    def bind_account(self, task_id: str, account_id: str) -> None:
+        task = self.get(task_id)
+        if task is None:
+            raise KeyError(task_id)
+        task.account_id = account_id
+        self.save(task)
 
 
 class StaminaInventoryRepository:
@@ -257,6 +311,11 @@ class RunRepository:
         with self.database.connection() as connection:
             rows = connection.execute("SELECT run_id FROM runs WHERE status = ? ORDER BY created_at", (RunStatus.PENDING.value,)).fetchall()
         return [self.get(row["run_id"]) for row in rows if row]
+
+    def latest(self) -> dict | None:
+        with self.database.connection() as connection:
+            row = connection.execute("SELECT run_id FROM runs ORDER BY created_at DESC LIMIT 1").fetchone()
+        return self.get(row["run_id"]) if row else None
 
 
 class StaminaUsageRepository:

@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS assistant_settings (
 CREATE TABLE IF NOT EXISTS accounts (
     account_id TEXT PRIMARY KEY,
     display_name TEXT NOT NULL UNIQUE,
+    trainer_id TEXT NOT NULL DEFAULT '',
+    trainer_name TEXT NOT NULL DEFAULT '',
     platform_hint TEXT NOT NULL DEFAULT '',
     notes TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
@@ -42,7 +44,7 @@ CREATE TABLE IF NOT EXISTS device_profiles (
 
 CREATE TABLE IF NOT EXISTS tasks (
     task_id TEXT PRIMARY KEY,
-    account_id TEXT NOT NULL,
+    account_id TEXT,
     name TEXT NOT NULL,
     task_version INTEGER NOT NULL,
     payload TEXT NOT NULL,
@@ -252,12 +254,75 @@ class Database:
             connection.close()
 
     def initialize(self) -> None:
-        with self.transaction() as connection:
+        connection = self.connect()
+        try:
             connection.executescript(SCHEMA_SQL)
+            self._ensure_account_columns(connection)
+            self._migrate_tasks_account_nullable(connection)
+            connection.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_trainer_id_unique ON accounts(trainer_id) WHERE trainer_id <> ''"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tasks_account ON tasks(account_id)"
+            )
             connection.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, datetime('now'))",
                 (SCHEMA_VERSION,),
             )
+            connection.commit()
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _table_columns(connection: sqlite3.Connection, table: str) -> dict[str, sqlite3.Row]:
+        return {row["name"]: row for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
+
+    def _ensure_account_columns(self, connection: sqlite3.Connection) -> None:
+        columns = self._table_columns(connection, "accounts")
+        if "trainer_id" not in columns:
+            connection.execute("ALTER TABLE accounts ADD COLUMN trainer_id TEXT NOT NULL DEFAULT ''")
+        if "trainer_name" not in columns:
+            connection.execute("ALTER TABLE accounts ADD COLUMN trainer_name TEXT NOT NULL DEFAULT ''")
+
+    def _migrate_tasks_account_nullable(self, connection: sqlite3.Connection) -> None:
+        columns = self._table_columns(connection, "tasks")
+        account_column = columns.get("account_id")
+        if account_column is None or int(account_column["notnull"]) == 0:
+            return
+        connection.execute("PRAGMA foreign_keys = OFF")
+        connection.execute("PRAGMA legacy_alter_table = ON")
+        try:
+            connection.executescript(
+                """
+                BEGIN;
+                DROP INDEX IF EXISTS idx_tasks_account;
+                ALTER TABLE tasks RENAME TO tasks_legacy;
+                CREATE TABLE tasks (
+                    task_id TEXT PRIMARY KEY,
+                    account_id TEXT,
+                    name TEXT NOT NULL,
+                    task_version INTEGER NOT NULL,
+                    payload TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
+                );
+                INSERT INTO tasks(task_id, account_id, name, task_version, payload, created_at, updated_at)
+                SELECT task_id,
+                       CASE WHEN account_id IN (SELECT account_id FROM accounts) THEN account_id ELSE NULL END,
+                       name, task_version, payload, created_at, updated_at
+                FROM tasks_legacy;
+                DROP TABLE tasks_legacy;
+                CREATE INDEX idx_tasks_account ON tasks(account_id);
+                COMMIT;
+                """
+            )
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.execute("PRAGMA legacy_alter_table = OFF")
+            connection.execute("PRAGMA foreign_keys = ON")
 
     def backup(self, target: str | Path) -> Path:
         target_path = Path(target)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 import subprocess
 import uuid
 from datetime import datetime
@@ -30,6 +31,7 @@ from uma_assistant.domain.models import (
 from uma_assistant.service import AppService
 from uma_assistant.ui.theme import COLORS, configure_styles
 from uma_assistant.version import APP_NAME, VERSION
+from uma_assistant.workflows.account_identification import account_identification_steps
 
 
 class DesktopApp(tk.Tk):
@@ -59,6 +61,7 @@ class DesktopApp(tk.Tk):
             ("devices", "设备连接"),
             ("stamina", "体力道具"),
             ("library", "资料库"),
+            ("runtime", "运行状态"),
             ("logs", "运行与诊断"),
             ("settings", "助手设置"),
         ]
@@ -92,6 +95,7 @@ class DesktopApp(tk.Tk):
             "devices": DevicePage(self.content, self),
             "stamina": StaminaPage(self.content, self),
             "library": LibraryPage(self.content, self),
+            "runtime": RuntimePage(self.content, self),
             "logs": LogPage(self.content, self),
             "settings": SettingsPage(self.content, self),
         }
@@ -168,7 +172,7 @@ class TaskPage(BasePage):
         self.account_map: dict[str, str] = {}
         self.backend_map: dict[str, str] = {}
         self.device_map: dict[str, object] = {}
-        self.header("多轮任务", "保存任务版本快照，并在启动前检查账号、预设、平台和设备。")
+        self.header("多轮任务", "仅配置基础育成参数；任务开始时无需选择账号，运行后从游戏资料页识别绑定。")
         body = tk.Frame(self, bg=COLORS["background"])
         body.pack(fill="both", expand=True)
         left = tk.Frame(body, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1, width=275)
@@ -222,14 +226,6 @@ class TaskPage(BasePage):
         row = 0
         ttk.Label(self.form, text="基础配置", style="Section.TLabel").grid(row=row, column=0, columnspan=2, sticky="w", padx=18, pady=(18, 4))
         row += 1
-        self._entry(row, 0, "任务名称", "name")
-        account_frame = tk.Frame(self.form, bg=COLORS["surface"])
-        account_frame.grid(row=row, column=1, sticky="ew", padx=18, pady=7)
-        ttk.Label(account_frame, text="账号", style="Card.TLabel").pack(anchor="w", pady=(0, 4))
-        self.account_combo = ttk.Combobox(account_frame, textvariable=self._var("account"), state="readonly")
-        self.account_combo.pack(side="left", fill="x", expand=True)
-        ttk.Button(account_frame, text="新建账号", command=self._create_account).pack(side="left", padx=(6, 0))
-        row += 1
         self.backend_combo = self._combo(row, 0, "育成平台", "backend")
         self.backend_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_task_devices())
         self.device_combo = self._combo(row, 1, "设备", "device")
@@ -240,40 +236,16 @@ class TaskPage(BasePage):
         self._entry(row, 0, "支援卡编成 ID", "support_loadout_id")
         self._entry(row, 1, "种马继承编成 ID", "inheritance_loadout_id")
         row += 1
-        ttk.Label(self.form, text="比赛与技能预设", style="Section.TLabel").grid(row=row, column=0, columnspan=2, sticky="w", padx=18, pady=(16, 4))
-        row += 1
-        self._entry(row, 0, "比赛日程预设 ID", "race_schedule_preset_id")
-        self._entry(row, 1, "训练员能力预设 ID", "trainer_ability_preset_id")
-        row += 1
-        self._entry(row, 0, "闹钟技能方案 ID", "alarm_skill_preset_id")
-        self._entry(row, 1, "结局技能方案 ID", "ending_skill_preset_id")
-        row += 1
-        self._entry(row, 0, "继承因子预设 ID", "inheritance_factor_preset_id")
-        self._entry(row, 1, "单场闹钟上限", "max_alarm_per_run")
-        row += 1
-        ttk.Label(self.form, text="多轮与体力补充", style="Section.TLabel").grid(row=row, column=0, columnspan=2, sticky="w", padx=18, pady=(16, 4))
+        ttk.Label(self.form, text="多轮与安全停止", style="Section.TLabel").grid(row=row, column=0, columnspan=2, sticky="w", padx=18, pady=(16, 4))
         row += 1
         self._entry(row, 0, "最大轮数", "max_rounds")
-        self._entry(row, 1, "每轮体力道具上限", "stamina_per_round")
-        row += 1
-        self._entry(row, 0, "整批体力道具上限", "stamina_per_batch")
-        self._entry(row, 1, "最低库存保留量", "stamina_stock_keep")
-        row += 1
-        self._entry(row, 0, "允许道具 ID（逗号分隔，按优先级）", "stamina_items")
-        self.stamina_trigger_combo = self._combo(row, 1, "体力触发方式", "stamina_trigger", ["仅在明确不足时", "按体力阈值"])
-        row += 1
-        self._entry(row, 0, "体力阈值（主动模式必填）", "stamina_threshold")
-        self.no_item_combo = self._combo(row, 1, "无可用道具时", "no_item_policy", ["暂停任务", "结束批次"])
+        self._entry(row, 1, "单场闹钟上限", "max_alarm_per_run")
         row += 1
         flags = tk.Frame(self.form, bg=COLORS["surface"])
         flags.grid(row=row, column=0, columnspan=2, sticky="w", padx=18, pady=8)
-        self.vars["stamina_enabled"] = tk.BooleanVar(value=False)
         self.vars["game_inheritance"] = tk.BooleanVar(value=False)
         self.vars["game_auto"] = tk.BooleanVar(value=False)
         self.vars["stop_on_target"] = tk.BooleanVar(value=True)
-        self.vars["allow_stop_auto"] = tk.BooleanVar(value=False)
-        ttk.Checkbutton(flags, text="启用体力恢复", variable=self.vars["stamina_enabled"]).pack(side="left", padx=(0, 14))
-        ttk.Checkbutton(flags, text="允许临时停止 Auto", variable=self.vars["allow_stop_auto"]).pack(side="left", padx=(0, 14))
         ttk.Checkbutton(flags, text="种马预设已完成", variable=self.vars["game_inheritance"]).pack(side="left", padx=(0, 14))
         ttk.Checkbutton(flags, text="局内 Auto 已设置", variable=self.vars["game_auto"]).pack(side="left", padx=(0, 14))
         ttk.Checkbutton(flags, text="达标自动停止", variable=self.vars["stop_on_target"]).pack(side="left")
@@ -282,15 +254,11 @@ class TaskPage(BasePage):
         actions.grid(row=row, column=0, columnspan=2, sticky="ew", padx=18, pady=(14, 22))
         ttk.Button(actions, text="保存任务", style="Accent.TButton", command=self._save_task).pack(side="left")
         ttk.Button(actions, text="启动前预检", command=self._preflight).pack(side="left", padx=8)
+        ttk.Button(actions, text="开始执行任务", command=self._start_task).pack(side="left", padx=8)
         self.preflight_label = ttk.Label(actions, text="", style="CardMuted.TLabel")
         self.preflight_label.pack(side="left", padx=8)
 
     def refresh(self) -> None:
-        accounts = self.service.accounts.list()
-        self.account_map = {f"{item['display_name']} · {item['account_id'][-6:]}": item["account_id"] for item in accounts}
-        self.account_combo.configure(values=list(self.account_map))
-        if accounts and self.vars["account"].get() not in self.account_map:
-            self.vars["account"].set(next(iter(self.account_map)))
         backends = self.service.list_backends()
         self.backend_lookup = {item["backend_id"]: item for item in backends}
         self.backend_map = {
@@ -307,29 +275,15 @@ class TaskPage(BasePage):
 
     def _reload_tasks(self, select_id: str | None = None) -> None:
         self.tasks = self.service.tasks.list()
-        self.task_map = {f"{item.name} · {item.task_id[-6:]}": item.task_id for item in self.tasks}
+        self.task_map = {f"任务 · {item.task_id[-6:]}": item.task_id for item in self.tasks}
         self.task_list.delete(0, "end")
         selected_index = None
         for index, task in enumerate(self.tasks):
-            self.task_list.insert("end", f"{task.name} · {task.task_id[-6:]}")
+            self.task_list.insert("end", f"任务 · {task.task_id[-6:]}")
             if task.task_id == select_id:
                 selected_index = index
         if selected_index is not None:
             self.task_list.selection_set(selected_index)
-
-    def _create_account(self) -> None:
-        name = simpledialog.askstring("新建账号", "账号显示名称：", parent=self)
-        if not name:
-            return
-        try:
-            account_id = self.service.accounts.create(name=name)
-        except Exception as exc:
-            messagebox.showerror("新建账号失败", str(exc), parent=self)
-            return
-        self.refresh()
-        match = next((label for label, identifier in self.account_map.items() if identifier == account_id), None)
-        if match:
-            self.vars["account"].set(match)
 
     def _on_task_select(self, _event=None) -> None:
         selection = self.task_list.curselection()
@@ -343,9 +297,6 @@ class TaskPage(BasePage):
 
     def _load_task(self, task: MultiRoundTask) -> None:
         self.current_task = task
-        self.vars["name"].set(task.name)
-        account_label = next((label for label, value in self.account_map.items() if value == task.account_id), "")
-        self.vars["account"].set(account_label)
         backend_id = task.execution_target.backend_id or self.service.settings().startup_backend_id
         backend_label = next((label for label, value in self.backend_map.items() if value == backend_id), "")
         self.vars["backend"].set(backend_label)
@@ -355,26 +306,11 @@ class TaskPage(BasePage):
             "scenario_id": task.scenario_id,
             "support_loadout_id": task.support_loadout_id,
             "inheritance_loadout_id": task.inheritance_loadout_id,
-            "race_schedule_preset_id": task.race_schedule_preset_id,
-            "trainer_ability_preset_id": task.trainer_ability_preset_id,
-            "alarm_skill_preset_id": task.alarm_skill_preset_id,
-            "ending_skill_preset_id": task.ending_skill_preset_id,
-            "inheritance_factor_preset_id": task.inheritance_factor_preset_id,
             "max_alarm_per_run": str(task.max_alarm_per_run),
             "max_rounds": str(task.max_rounds),
         }
         for key, value in mapping.items():
             self.vars[key].set(value)
-        preset = task.stamina_recovery_preset
-        self.vars["stamina_enabled"].set(preset.enabled)
-        self.vars["allow_stop_auto"].set(preset.allow_temporarily_stop_auto)
-        self.vars["stamina_per_round"].set(str(preset.per_round_limit))
-        self.vars["stamina_per_batch"].set(str(preset.per_batch_limit))
-        self.vars["stamina_stock_keep"].set(str(preset.minimum_stock_keep))
-        self.vars["stamina_items"].set(",".join(item.item_id for item in preset.items))
-        self.vars["stamina_trigger"].set("按体力阈值" if preset.trigger_mode is StaminaTriggerMode.THRESHOLD else "仅在明确不足时")
-        self.vars["stamina_threshold"].set("" if preset.stamina_threshold is None else str(preset.stamina_threshold))
-        self.vars["no_item_policy"].set("结束批次" if preset.no_item_policy is NoItemPolicy.STOP_BATCH else "暂停任务")
         self.vars["game_inheritance"].set(task.game_inheritance_preset_ready)
         self.vars["game_auto"].set(task.game_auto_setting_ready)
         self.vars["stop_on_target"].set(task.stop_on_target)
@@ -382,16 +318,12 @@ class TaskPage(BasePage):
     def _new_task(self) -> None:
         self.current_task = None
         self.task_list.selection_clear(0, "end")
-        defaults = {"name": "新的多轮任务", "character_id": "", "scenario_id": "", "support_loadout_id": "", "inheritance_loadout_id": "", "race_schedule_preset_id": "", "trainer_ability_preset_id": "", "alarm_skill_preset_id": "", "ending_skill_preset_id": "", "inheritance_factor_preset_id": "", "max_alarm_per_run": "5", "max_rounds": "1", "stamina_per_round": "1", "stamina_per_batch": "5", "stamina_stock_keep": "0", "stamina_items": "", "stamina_threshold": ""}
+        defaults = {"character_id": "", "scenario_id": "", "support_loadout_id": "", "inheritance_loadout_id": "", "max_alarm_per_run": "5", "max_rounds": "1"}
         for key, value in defaults.items():
             self.vars[key].set(value)
-        self.vars["stamina_enabled"].set(False)
-        self.vars["allow_stop_auto"].set(False)
         self.vars["game_inheritance"].set(False)
         self.vars["game_auto"].set(False)
         self.vars["stop_on_target"].set(True)
-        self.vars["stamina_trigger"].set("仅在明确不足时")
-        self.vars["no_item_policy"].set("暂停任务")
 
     def _delete_task(self) -> None:
         if not self.current_task:
@@ -422,9 +354,6 @@ class TaskPage(BasePage):
             self.vars["device"].set("（当前没有可运行设备）")
 
     def _task_from_form(self) -> MultiRoundTask:
-        account_id = self.account_map.get(self.vars["account"].get())
-        if not account_id:
-            raise ValueError("请先新建并选择账号")
         backend_label = self.vars["backend"].get()
         backend_id = self.backend_map.get(backend_label, "")
         device = self.device_map.get(self.vars["device"].get())
@@ -434,41 +363,18 @@ class TaskPage(BasePage):
             device_id = device.device_id
         selection_mode = SelectionMode.FIXED if backend_id or device_id else SelectionMode.FOLLOW_STARTUP
         target = ExecutionTarget(selection_mode=selection_mode, backend_id=backend_id, device_id=device_id)
-        item_ids = [item.strip() for item in self.vars["stamina_items"].get().split(",") if item.strip()]
-        trigger = StaminaTriggerMode.THRESHOLD if self.vars["stamina_trigger"].get() == "按体力阈值" else StaminaTriggerMode.EXPLICIT_SHORTAGE
-        threshold_text = self.vars["stamina_threshold"].get().strip()
-        threshold = int(threshold_text) if threshold_text else None
-        preset = StaminaRecoveryPreset(
-            enabled=bool(self.vars["stamina_enabled"].get()),
-            trigger_mode=trigger,
-            stamina_threshold=threshold,
-            items=[StaminaItemRule(item_id=item_id, display_name_snapshot=item_id, priority=index + 1) for index, item_id in enumerate(item_ids)],
-            per_round_limit=max(1, int(self.vars["stamina_per_round"].get() or "1")),
-            per_batch_limit=max(1, int(self.vars["stamina_per_batch"].get() or "1")),
-            minimum_stock_keep=max(0, int(self.vars["stamina_stock_keep"].get() or "0")),
-            allow_temporarily_stop_auto=bool(self.vars["allow_stop_auto"].get()),
-            no_item_policy=NoItemPolicy.STOP_BATCH if self.vars["no_item_policy"].get() == "结束批次" else NoItemPolicy.PAUSE,
-        )
         if self.current_task:
             task = self.current_task
             task.task_version += 1
         else:
-            task = MultiRoundTask(task_id="", name="", account_id=account_id)
-        task.name = self.vars["name"].get().strip() or "未命名任务"
-        task.account_id = account_id
+            task = MultiRoundTask(task_id="", name="育成任务", account_id=None)
         task.execution_target = target
         task.character_id = self.vars["character_id"].get().strip()
         task.scenario_id = self.vars["scenario_id"].get().strip()
         task.support_loadout_id = self.vars["support_loadout_id"].get().strip()
         task.inheritance_loadout_id = self.vars["inheritance_loadout_id"].get().strip()
-        task.race_schedule_preset_id = self.vars["race_schedule_preset_id"].get().strip()
-        task.trainer_ability_preset_id = self.vars["trainer_ability_preset_id"].get().strip()
-        task.alarm_skill_preset_id = self.vars["alarm_skill_preset_id"].get().strip()
-        task.ending_skill_preset_id = self.vars["ending_skill_preset_id"].get().strip()
-        task.inheritance_factor_preset_id = self.vars["inheritance_factor_preset_id"].get().strip()
         task.max_alarm_per_run = max(0, int(self.vars["max_alarm_per_run"].get() or "0"))
         task.max_rounds = max(1, int(self.vars["max_rounds"].get() or "1"))
-        task.stamina_recovery_preset = preset
         task.game_inheritance_preset_ready = bool(self.vars["game_inheritance"].get())
         task.game_auto_setting_ready = bool(self.vars["game_auto"].get())
         task.stop_on_target = bool(self.vars["stop_on_target"].get())
@@ -484,6 +390,23 @@ class TaskPage(BasePage):
             return
         self._reload_tasks(select_id=task.task_id)
         messagebox.showinfo("任务已保存", f"{task.name} 已保存为版本 {task.task_version}。", parent=self)
+
+    def _start_task(self) -> None:
+        try:
+            task = self._task_from_form()
+            self.service.save_task(task)
+            self.current_task = task
+            result = self.service.start_task(task.task_id)
+        except Exception as exc:
+            messagebox.showerror("启动失败", str(exc), parent=self)
+            return
+        self._reload_tasks(select_id=task.task_id)
+        if not result.ok:
+            self.preflight_label.configure(text="预检未通过", foreground=COLORS["danger"])
+            messagebox.showwarning("启动前预检未通过", "\n".join(f"· {item}" for item in result.errors), parent=self)
+            return
+        self.preflight_label.configure(text="任务已启动", foreground=COLORS["success"])
+        messagebox.showinfo("任务已启动", "请打开“运行状态”页面，完成游戏资料页账号识别与绑定。", parent=self)
 
     def _preflight(self) -> None:
         try:
@@ -542,14 +465,17 @@ class FormationPage(BasePage):
         self.tab_inheritance = tk.Frame(self.notebook, bg=COLORS["background"])
         self.tab_characters = tk.Frame(self.notebook, bg=COLORS["background"])
         self.tab_races = tk.Frame(self.notebook, bg=COLORS["background"])
+        self.tab_presets = tk.Frame(self.notebook, bg=COLORS["background"])
         self.notebook.add(self.tab_support, text="支援卡编成")
         self.notebook.add(self.tab_inheritance, text="种马编成")
         self.notebook.add(self.tab_characters, text="马娘卡")
         self.notebook.add(self.tab_races, text="比赛日程")
+        self.notebook.add(self.tab_presets, text="比赛与技能预设")
         self._build_support_tab()
         self._build_inheritance_tab()
         self._build_characters_tab()
         self._build_races_tab()
+        self._build_presets_tab()
 
     @staticmethod
     def _toolbar(parent) -> tk.Frame:
@@ -669,6 +595,138 @@ class FormationPage(BasePage):
         ttk.Button(form, text="保存日程", style="Accent.TButton", command=self._save_schedule).pack(side="left", padx=6)
         ttk.Button(self.tab_races, text="删除选中日程", style="Danger.TButton", command=self._delete_schedule).pack(anchor="w", pady=(5, 0))
 
+    def _build_presets_tab(self) -> None:
+        self.preset_vars: dict[str, tk.Variable] = {
+            key: tk.StringVar()
+            for key in (
+                "race_schedule_preset_id",
+                "trainer_ability_preset_id",
+                "alarm_skill_preset_id",
+                "ending_skill_preset_id",
+                "inheritance_factor_preset_id",
+                "max_alarm_per_run",
+                "max_rounds",
+                "stamina_per_round",
+                "stamina_per_batch",
+                "stamina_stock_keep",
+                "stamina_items",
+                "stamina_trigger",
+                "stamina_threshold",
+                "no_item_policy",
+            )
+        }
+        self.preset_vars["stamina_enabled"] = tk.BooleanVar(value=False)
+        self.preset_vars["allow_stop_auto"] = tk.BooleanVar(value=False)
+        task_bar = tk.Frame(self.tab_presets, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        task_bar.pack(fill="x")
+        ttk.Label(task_bar, text="目标多轮任务", style="Card.TLabel").pack(side="left", padx=(12, 6), pady=10)
+        self.preset_task_combo = ttk.Combobox(task_bar, state="readonly", width=42)
+        self.preset_task_combo.pack(side="left")
+        self.preset_task_combo.bind("<<ComboboxSelected>>", lambda _e: self._load_advanced_preset())
+        ttk.Label(task_bar, text="先保存基础任务，再在这里配置其比赛、技能与体力方案", style="CardMuted.TLabel").pack(side="left", padx=10)
+        form = tk.Frame(self.tab_presets, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        form.pack(fill="both", expand=True, pady=(10, 0))
+        for column in range(4):
+            form.grid_columnconfigure(column, weight=1 if column % 2 else 0)
+
+        def add_field(row: int, column: int, label: str, key: str, *, values: list[str] | None = None) -> None:
+            ttk.Label(form, text=label, style="Card.TLabel").grid(row=row, column=column, sticky="w", padx=(16, 6), pady=7)
+            if values is not None:
+                widget = ttk.Combobox(form, textvariable=self.preset_vars[key], values=values, width=30)
+                if key == "race_schedule_preset_id":
+                    self.preset_schedule_combo = widget
+            else:
+                widget = ttk.Entry(form, textvariable=self.preset_vars[key], width=32)
+            widget.grid(row=row, column=column + 1, sticky="ew", padx=(0, 14), pady=7)
+
+        ttk.Label(form, text="比赛与技能预设", style="Section.TLabel").grid(row=0, column=0, columnspan=4, sticky="w", padx=16, pady=(18, 4))
+        add_field(1, 0, "比赛日程预设", "race_schedule_preset_id", values=[""])
+        add_field(1, 2, "训练员能力预设 ID", "trainer_ability_preset_id")
+        add_field(2, 0, "闹钟技能方案 ID", "alarm_skill_preset_id")
+        add_field(2, 2, "结局技能方案 ID", "ending_skill_preset_id")
+        add_field(3, 0, "继承因子预设 ID", "inheritance_factor_preset_id")
+        add_field(3, 2, "单场闹钟上限", "max_alarm_per_run")
+        ttk.Label(form, text="多轮与体力补充", style="Section.TLabel").grid(row=4, column=0, columnspan=4, sticky="w", padx=16, pady=(18, 4))
+        add_field(5, 0, "最大轮数", "max_rounds")
+        add_field(5, 2, "每轮体力道具上限", "stamina_per_round")
+        add_field(6, 0, "整批体力道具上限", "stamina_per_batch")
+        add_field(6, 2, "最低库存保留量", "stamina_stock_keep")
+        add_field(7, 0, "允许道具 ID（逗号分隔，按优先级）", "stamina_items")
+        add_field(7, 2, "体力触发方式", "stamina_trigger", values=["仅在明确不足时", "按体力阈值"])
+        add_field(8, 0, "体力阈值（主动模式必填）", "stamina_threshold")
+        add_field(8, 2, "无可用道具时", "no_item_policy", values=["暂停任务", "结束批次"])
+        checks = tk.Frame(form, bg=COLORS["surface"])
+        checks.grid(row=9, column=0, columnspan=4, sticky="w", padx=16, pady=10)
+        ttk.Checkbutton(checks, text="启用体力恢复", variable=self.preset_vars["stamina_enabled"]).pack(side="left", padx=(0, 16))
+        ttk.Checkbutton(checks, text="允许临时停止 Auto", variable=self.preset_vars["allow_stop_auto"]).pack(side="left")
+        ttk.Button(form, text="保存比赛与技能预设", style="Accent.TButton", command=self._save_advanced_preset).grid(row=10, column=0, columnspan=2, sticky="w", padx=16, pady=(8, 18))
+
+    def _selected_preset_task(self) -> MultiRoundTask | None:
+        task_id = getattr(self, "preset_task_map", {}).get(self.preset_task_combo.get())
+        return self.service.tasks.get(task_id) if task_id else None
+
+    def _load_advanced_preset(self) -> None:
+        task = self._selected_preset_task()
+        if task is None:
+            return
+        mapping = {
+            "race_schedule_preset_id": task.race_schedule_preset_id,
+            "trainer_ability_preset_id": task.trainer_ability_preset_id,
+            "alarm_skill_preset_id": task.alarm_skill_preset_id,
+            "ending_skill_preset_id": task.ending_skill_preset_id,
+            "inheritance_factor_preset_id": task.inheritance_factor_preset_id,
+            "max_alarm_per_run": str(task.max_alarm_per_run),
+            "max_rounds": str(task.max_rounds),
+        }
+        for key, value in mapping.items():
+            self.preset_vars[key].set(value)
+        preset = task.stamina_recovery_preset
+        self.preset_vars["stamina_enabled"].set(preset.enabled)
+        self.preset_vars["allow_stop_auto"].set(preset.allow_temporarily_stop_auto)
+        self.preset_vars["stamina_per_round"].set(str(preset.per_round_limit))
+        self.preset_vars["stamina_per_batch"].set(str(preset.per_batch_limit))
+        self.preset_vars["stamina_stock_keep"].set(str(preset.minimum_stock_keep))
+        self.preset_vars["stamina_items"].set(",".join(item.item_id for item in preset.items))
+        self.preset_vars["stamina_trigger"].set("按体力阈值" if preset.trigger_mode is StaminaTriggerMode.THRESHOLD else "仅在明确不足时")
+        self.preset_vars["stamina_threshold"].set("" if preset.stamina_threshold is None else str(preset.stamina_threshold))
+        self.preset_vars["no_item_policy"].set("结束批次" if preset.no_item_policy is NoItemPolicy.STOP_BATCH else "暂停任务")
+
+    def _save_advanced_preset(self) -> None:
+        task = self._selected_preset_task()
+        if task is None:
+            messagebox.showwarning("没有任务", "请先在多轮任务页保存基础任务。", parent=self)
+            return
+        try:
+            item_ids = [item.strip() for item in self.preset_vars["stamina_items"].get().split(",") if item.strip()]
+            trigger = StaminaTriggerMode.THRESHOLD if self.preset_vars["stamina_trigger"].get() == "按体力阈值" else StaminaTriggerMode.EXPLICIT_SHORTAGE
+            threshold_text = self.preset_vars["stamina_threshold"].get().strip()
+            preset = StaminaRecoveryPreset(
+                enabled=bool(self.preset_vars["stamina_enabled"].get()),
+                trigger_mode=trigger,
+                stamina_threshold=int(threshold_text) if threshold_text else None,
+                items=[StaminaItemRule(item_id=item_id, display_name_snapshot=item_id, priority=index + 1) for index, item_id in enumerate(item_ids)],
+                per_round_limit=max(1, int(self.preset_vars["stamina_per_round"].get() or "1")),
+                per_batch_limit=max(1, int(self.preset_vars["stamina_per_batch"].get() or "1")),
+                minimum_stock_keep=max(0, int(self.preset_vars["stamina_stock_keep"].get() or "0")),
+                allow_temporarily_stop_auto=bool(self.preset_vars["allow_stop_auto"].get()),
+                no_item_policy=NoItemPolicy.STOP_BATCH if self.preset_vars["no_item_policy"].get() == "结束批次" else NoItemPolicy.PAUSE,
+            )
+            task.race_schedule_preset_id = self.preset_vars["race_schedule_preset_id"].get().strip()
+            task.trainer_ability_preset_id = self.preset_vars["trainer_ability_preset_id"].get().strip()
+            task.alarm_skill_preset_id = self.preset_vars["alarm_skill_preset_id"].get().strip()
+            task.ending_skill_preset_id = self.preset_vars["ending_skill_preset_id"].get().strip()
+            task.inheritance_factor_preset_id = self.preset_vars["inheritance_factor_preset_id"].get().strip()
+            task.max_alarm_per_run = max(0, int(self.preset_vars["max_alarm_per_run"].get() or "0"))
+            task.max_rounds = max(1, int(self.preset_vars["max_rounds"].get() or "1"))
+            task.stamina_recovery_preset = preset
+            task.task_version += 1
+            self.service.save_task(task)
+        except Exception as exc:
+            messagebox.showerror("保存失败", str(exc), parent=self)
+            return
+        messagebox.showinfo("已保存", "比赛、技能、多轮与体力预设已保存到所选任务。", parent=self)
+        self._refresh_data()
+
     def refresh(self) -> None:
         accounts = self.service.accounts.list()
         self.account_map = {f"{item['display_name']} · {item['account_id'][-6:]}": item["account_id"] for item in accounts}
@@ -702,6 +760,15 @@ class FormationPage(BasePage):
         self._clear_and_fill("race_definitions", definitions, lambda item: (item.race_id, item.display_name, item.grade, item.venue, item.surface, item.distance))
         schedules = self.service.races.list_schedules()
         self._clear_and_fill("race_schedules", schedules, lambda item: (item.preset_id, item.name, item.game_binding_slot or "", len(item.entries), item.fingerprint))
+        self.preset_schedule_combo.configure(values=["", *[item.preset_id for item in schedules]])
+        tasks = self.service.tasks.list()
+        self.preset_task_map = {f"任务 · {item.task_id[-6:]}": item.task_id for item in tasks}
+        current_label = self.preset_task_combo.get()
+        self.preset_task_combo.configure(values=list(self.preset_task_map))
+        if current_label not in self.preset_task_map:
+            self.preset_task_combo.set(next(iter(self.preset_task_map), ""))
+        if self.preset_task_combo.get():
+            self._load_advanced_preset()
 
     def _form(self, title: str, fields: list[tuple[str, str, str]]) -> dict[str, str] | None:
         dialog = FormDialog(self, title, fields)
@@ -1150,6 +1217,153 @@ class LibraryPage(BasePage):
             messagebox.showerror("回滚失败", str(exc), parent=self)
             return
         self.refresh()
+
+
+class RuntimePage(BasePage):
+    def __init__(self, parent, app):
+        super().__init__(parent, app)
+        self.preview_image = None
+        self.header("运行状态", "任务启动后在此显示当前任务、游戏画面、最近结果与账号识别绑定。")
+        self.current_card = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        self.current_card.pack(fill="x")
+        self.current_title = tk.Label(self.current_card, text="当前无运行中的任务", bg=COLORS["surface"], fg=COLORS["text"], font=("Microsoft YaHei UI", 15, "bold"))
+        self.current_title.pack(anchor="w", padx=20, pady=(16, 4))
+        self.current_subtitle = tk.Label(self.current_card, text="可在“多轮任务”中保存并开始执行。", bg=COLORS["surface"], fg=COLORS["muted"], font=("Microsoft YaHei UI", 10))
+        self.current_subtitle.pack(anchor="w", padx=20, pady=(0, 16))
+        body = tk.Frame(self, bg=COLORS["background"])
+        body.pack(fill="both", expand=True, pady=(14, 0))
+        left = tk.Frame(body, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1, width=430)
+        left.pack(side="left", fill="y", padx=(0, 14))
+        left.pack_propagate(False)
+        ttk.Label(left, text="游戏实时画面", style="Section.TLabel").pack(anchor="w", padx=14, pady=(14, 8))
+        self.preview_label = tk.Label(left, text="尚未刷新画面", bg="#1F1D1B", fg="#D7CEC5", height=26, width=48)
+        self.preview_label.pack(fill="both", expand=True, padx=14)
+        preview_bar = tk.Frame(left, bg=COLORS["surface"])
+        preview_bar.pack(fill="x", padx=14, pady=12)
+        ttk.Button(preview_bar, text="刷新游戏画面", style="Accent.TButton", command=self._refresh_screen).pack(side="left")
+        self.screen_status = ttk.Label(preview_bar, text="", style="CardMuted.TLabel")
+        self.screen_status.pack(side="left", padx=8)
+        right = tk.Frame(body, bg=COLORS["background"])
+        right.pack(side="left", fill="both", expand=True)
+        task_card = tk.Frame(right, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        task_card.pack(fill="x")
+        ttk.Label(task_card, text="当前任务与账号", style="Section.TLabel").pack(anchor="w", padx=16, pady=(14, 6))
+        self.task_summary = tk.Label(task_card, text="", bg=COLORS["surface"], fg=COLORS["text"], justify="left", anchor="w", font=("Microsoft YaHei UI", 10))
+        self.task_summary.pack(fill="x", padx=16, pady=(0, 12))
+        flow_card = tk.Frame(right, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        flow_card.pack(fill="x", pady=(12, 0))
+        ttk.Label(flow_card, text="账号识别流程", style="Section.TLabel").pack(anchor="w", padx=16, pady=(14, 6))
+        steps = "\n".join(f"{index + 1}. {step.description}" for index, step in enumerate(account_identification_steps()))
+        ttk.Label(flow_card, text=steps, style="CardMuted.TLabel", justify="left").pack(anchor="w", padx=16)
+        form = tk.Frame(flow_card, bg=COLORS["surface"])
+        form.pack(fill="x", padx=16, pady=12)
+        self.trainer_id_var = tk.StringVar()
+        self.trainer_name_var = tk.StringVar()
+        ttk.Label(form, text="训练员 ID", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=5)
+        ttk.Entry(form, textvariable=self.trainer_id_var, width=22).grid(row=0, column=1, padx=(8, 14), pady=5)
+        ttk.Label(form, text="昵称", style="Card.TLabel").grid(row=0, column=2, sticky="w", pady=5)
+        ttk.Entry(form, textvariable=self.trainer_name_var, width=28).grid(row=0, column=3, padx=(8, 0), pady=5)
+        buttons = tk.Frame(flow_card, bg=COLORS["surface"])
+        buttons.pack(fill="x", padx=16, pady=(0, 14))
+        ttk.Button(buttons, text="打开资料页识别", command=self._explain_profile_open).pack(side="left")
+        ttk.Button(buttons, text="匹配并绑定账号", style="Accent.TButton", command=self._bind_account).pack(side="left", padx=8)
+        ttk.Button(buttons, text="查看诊断日志", command=lambda: self.app.show_page("logs")).pack(side="right")
+        recent_card = tk.Frame(right, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        recent_card.pack(fill="both", expand=True, pady=(12, 0))
+        ttk.Label(recent_card, text="最近一次任务", style="Section.TLabel").pack(anchor="w", padx=16, pady=(14, 6))
+        self.recent_text = tk.Text(recent_card, relief="flat", bg=COLORS["surface"], fg=COLORS["text"], height=7, wrap="word", font=("Microsoft YaHei UI", 10))
+        self.recent_text.pack(fill="both", expand=True, padx=16, pady=(0, 14))
+        self.recent_text.configure(state="disabled")
+
+    @staticmethod
+    def _write_bmp(path: Path, captured) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        width, height = captured.width, captured.height
+        row_bytes = width * 4
+        file_size = 54 + row_bytes * height
+        header = struct.pack("<2sIHHI", b"BM", file_size, 0, 0, 54)
+        dib = struct.pack("<IiiHHIIiiII", 40, width, height, 1, 32, 0, row_bytes * height, 0, 0, 0, 0)
+        with path.open("wb") as handle:
+            handle.write(header)
+            handle.write(dib)
+            for y in range(height - 1, -1, -1):
+                handle.write(captured.data[y * captured.stride : y * captured.stride + row_bytes])
+
+    def refresh(self) -> None:
+        task = self.service.active_task()
+        if task is None:
+            self.current_title.configure(text="当前无运行中的任务")
+            self.current_subtitle.configure(text="可在“多轮任务”中保存并开始执行。")
+            self.task_summary.configure(text="尚未启动任务。")
+        else:
+            account = next((item for item in self.service.accounts.list() if item["account_id"] == task.account_id), None)
+            title = f"任务 · {task.task_id[-6:]} · " + ("已绑定账号" if account else "等待识别账号")
+            self.current_title.configure(text=title)
+            self.current_subtitle.configure(text="任务已进入运行准备阶段；请先从游戏首页打开训练员资料页确认账号。")
+            account_line = f"账号：{account['display_name']} · ID {account.get('trainer_id') or '—'}" if account else "账号：待通过训练员 ID 与昵称识别"
+            self.task_summary.configure(text=f"平台：{task.execution_target.backend_id or self.service.settings().startup_backend_id}\n{account_line}\n最大轮数：{task.max_rounds} · 单场闹钟上限：{task.max_alarm_per_run}")
+        latest = self.service.runs.latest()
+        self.recent_text.configure(state="normal")
+        self.recent_text.delete("1.0", "end")
+        if latest:
+            self.recent_text.insert("end", f"任务：{latest['task_id']} · 第 {latest['round_number']} 轮 · 状态：{latest['status']}\n创建：{latest['created_at']}\n")
+        else:
+            self.recent_text.insert("end", "暂无已完成或待恢复的运行记录。\n")
+        self.recent_text.configure(state="disabled")
+
+    def _refresh_screen(self) -> None:
+        settings = self.service.settings()
+        if not settings.startup_backend_id or not settings.startup_device_id:
+            messagebox.showinfo("没有设备", "请先在设备连接页选择启动设备。", parent=self)
+            return
+        try:
+            backend = self.service.registry.get(settings.startup_backend_id)
+            backend.connect(settings.startup_device_id)
+            captured = backend.capture_game_viewport()
+            path = self.service.paths.screenshots_dir / "runtime-latest.bmp"
+            self._write_bmp(path, captured)
+            image = tk.PhotoImage(file=str(path))
+            factor = max(1, image.width() // 380, image.height() // 420)
+            if factor > 1:
+                image = image.subsample(factor, factor)
+            self.preview_image = image
+            self.preview_label.configure(image=image, text="")
+            self.screen_status.configure(text=f"已捕获 {captured.width}×{captured.height}")
+            self.service.event_log.write("runtime.capture", "已刷新游戏画面", width=captured.width, height=captured.height)
+        except Exception as exc:
+            self.screen_status.configure(text="画面刷新失败")
+            messagebox.showerror("刷新画面失败", str(exc), parent=self)
+
+    def _explain_profile_open(self) -> None:
+        steps = "\n".join(f"{index + 1}. {step.description}" for index, step in enumerate(account_identification_steps()))
+        self.service.event_log.write("account_identification.prompt", "已提示用户打开游戏资料页识别账号")
+        messagebox.showinfo(
+            "打开资料页识别",
+            f"{steps}\n\n当前资料页 OCR 和菜单点击标定尚未启用，程序不会盲点。请在游戏中打开プロフィール页面后，读取上方训练员 ID 与昵称并输入下方确认。",
+            parent=self,
+        )
+
+    def _bind_account(self) -> None:
+        task = self.service.active_task()
+        if task is None:
+            messagebox.showwarning("没有运行任务", "请先在多轮任务页开始执行任务。", parent=self)
+            return
+        trainer_id = self.trainer_id_var.get().strip()
+        trainer_name = self.trainer_name_var.get().strip()
+        try:
+            result, _task = self.service.identify_and_bind_task(task.task_id, trainer_id, trainer_name)
+            if result.requires_confirmation:
+                if not messagebox.askyesno("昵称不一致", f"{result.message}\n是否按新的昵称继续绑定？", parent=self):
+                    return
+                result, _task = self.service.identify_and_bind_task(task.task_id, trainer_id, trainer_name, confirm_mismatch=True)
+        except Exception as exc:
+            messagebox.showerror("账号绑定失败", str(exc), parent=self)
+            return
+        if result.status in {"matched", "created"}:
+            messagebox.showinfo("账号已确定", f"账号：{result.display_name}\n训练员 ID：{result.trainer_id}\n结果：{result.message}", parent=self)
+            self.refresh()
+        else:
+            messagebox.showwarning("账号未确定", result.message, parent=self)
 
 
 class LogPage(BasePage):

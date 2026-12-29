@@ -47,6 +47,17 @@ class PreflightResult:
     details: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(slots=True)
+class AccountIdentityResult:
+    status: str
+    account_id: str | None = None
+    trainer_id: str = ""
+    trainer_name: str = ""
+    display_name: str = ""
+    requires_confirmation: bool = False
+    message: str = ""
+
+
 class AppService:
     def __init__(
         self,
@@ -205,9 +216,10 @@ class AppService:
 
     def preflight(self, task: MultiRoundTask) -> PreflightResult:
         errors: list[str] = []
-        accounts = {item["account_id"] for item in self.accounts.list()}
-        if task.account_id not in accounts:
-            errors.append("任务账号不存在")
+        if task.account_id is not None:
+            accounts = {item["account_id"] for item in self.accounts.list()}
+            if task.account_id not in accounts:
+                errors.append("任务账号不存在")
         if not task.character_id:
             errors.append("未选择育成马娘")
         if not task.scenario_id:
@@ -221,7 +233,7 @@ class AppService:
         target, target_errors = self.resolve_target(task)
         errors.extend(target_errors)
         device: DeviceDescriptor | None = None
-        details: dict[str, Any] = {}
+        details: dict[str, Any] = {"account_status": "bound" if task.account_id else "pending_identification"}
         if not errors:
             backend = self.registry.get(target.backend_id)
             try:
@@ -234,18 +246,131 @@ class AppService:
         self.event_log.write("task.preflight", "任务预检完成", ok=result.ok, errors=errors, task_id=task.task_id)
         return result
 
-    def create_task(self, name: str, account_id: str, **values: Any) -> MultiRoundTask:
+    def create_task(self, name: str = "育成任务", account_id: str | None = None, **values: Any) -> MultiRoundTask:
         identifier = values.pop("task_id", None) or f"task_{uuid.uuid4().hex[:16]}"
         task = MultiRoundTask(task_id=identifier, name=name.strip() or "未命名任务", account_id=account_id, **values)
         self.tasks.save(task)
         self.event_log.write("task.saved", "已保存多轮任务", task_id=task.task_id, account_id=account_id)
         return task
 
+    def identify_account(
+        self,
+        trainer_id: str,
+        trainer_name: str,
+        *,
+        confirm_mismatch: bool = False,
+    ) -> AccountIdentityResult:
+        normalized_id = "".join(char for char in trainer_id if char.isdigit())
+        normalized_name = trainer_name.strip()
+        if not normalized_id or not normalized_name:
+            return AccountIdentityResult("paused", trainer_id=normalized_id, trainer_name=normalized_name, message="训练员 ID 或昵称无法识别")
+        existing = self.accounts.find_by_trainer_id(normalized_id)
+        if existing:
+            stored_name = existing.get("trainer_name") or existing["display_name"]
+            if stored_name == normalized_name or existing["display_name"] == normalized_name:
+                self.event_log.write("account.identified", "已通过训练员 ID 和昵称确认账号", account_id=existing["account_id"], trainer_id=normalized_id)
+                return AccountIdentityResult(
+                    "matched",
+                    existing["account_id"],
+                    normalized_id,
+                    normalized_name,
+                    existing["display_name"],
+                    message="账号匹配成功",
+                )
+            if not confirm_mismatch:
+                return AccountIdentityResult(
+                    "confirmation_required",
+                    existing["account_id"],
+                    normalized_id,
+                    normalized_name,
+                    existing["display_name"],
+                    True,
+                    f"训练员 ID 已绑定“{existing['display_name']}”，但昵称不同",
+                )
+            self.accounts.bind_trainer_identity(existing["account_id"], normalized_id, normalized_name)
+            self.event_log.write("account.identity_confirmed", "用户确认并更新账号昵称", account_id=existing["account_id"], trainer_id=normalized_id)
+            return AccountIdentityResult(
+                "matched",
+                existing["account_id"],
+                normalized_id,
+                normalized_name,
+                existing["display_name"],
+                message="昵称差异已确认",
+            )
+
+        name_matches = self.accounts.find_by_trainer_name(normalized_name)
+        if len(name_matches) == 1 and not name_matches[0].get("trainer_id"):
+            account = name_matches[0]
+            self.accounts.bind_trainer_identity(account["account_id"], normalized_id, normalized_name)
+            self.event_log.write("account.identity_bound", "已按昵称匹配并绑定训练员 ID", account_id=account["account_id"], trainer_id=normalized_id)
+            return AccountIdentityResult(
+                "matched",
+                account["account_id"],
+                normalized_id,
+                normalized_name,
+                account["display_name"],
+                message="已绑定到原有同名账号",
+            )
+
+        all_accounts = self.accounts.list()
+        display_name = normalized_name
+        if any(item["display_name"] == display_name for item in all_accounts):
+            display_name = f"{normalized_name} ({normalized_id[-4:]})"
+        account_id = self.accounts.create(
+            display_name=display_name,
+            account_id=f"trainer_{normalized_id}",
+            trainer_id=normalized_id,
+            trainer_name=normalized_name,
+            platform_hint=self.settings().startup_backend_id,
+        )
+        self.event_log.write("account.created", "已根据游戏资料创建账号", account_id=account_id, trainer_id=normalized_id)
+        return AccountIdentityResult("created", account_id, normalized_id, normalized_name, display_name, message="已创建并匹配新账号")
+
+    def identify_and_bind_task(
+        self,
+        task_id: str,
+        trainer_id: str,
+        trainer_name: str,
+        *,
+        confirm_mismatch: bool = False,
+    ) -> tuple[AccountIdentityResult, MultiRoundTask | None]:
+        task = self.tasks.get(task_id)
+        if task is None:
+            raise KeyError(task_id)
+        result = self.identify_account(trainer_id, trainer_name, confirm_mismatch=confirm_mismatch)
+        if result.account_id and result.status in {"matched", "created"}:
+            task.account_id = result.account_id
+            self.tasks.save(task)
+            self.event_log.write("task.account_bound", "任务已绑定识别到的账号", task_id=task_id, account_id=result.account_id)
+        return result, task
+
     def save_task(self, task: MultiRoundTask) -> None:
         if not task.task_id:
             task.task_id = f"task_{uuid.uuid4().hex[:16]}"
         self.tasks.save(task)
         self.event_log.write("task.saved", "已保存多轮任务", task_id=task.task_id)
+
+    def start_task(self, task_id: str) -> PreflightResult:
+        task = self.tasks.get(task_id)
+        if task is None:
+            raise KeyError(task_id)
+        result = self.preflight(task)
+        if not result.ok:
+            return result
+        settings = self.settings()
+        settings.active_task_id = task.task_id
+        self.save_settings(settings)
+        self.event_log.write(
+            "task.started",
+            "任务已启动，等待运行状态页确认账号",
+            task_id=task.task_id,
+            account_status="bound" if task.account_id else "pending_identification",
+        )
+        return result
+
+    def active_task(self) -> MultiRoundTask | None:
+        task_id = self.settings().active_task_id
+        return self.tasks.get(task_id) if task_id else None
 
     def add_stamina_item(self, item: StaminaItemStock) -> None:
         self.stamina_inventory.upsert(item)

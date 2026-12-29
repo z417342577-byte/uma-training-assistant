@@ -113,7 +113,7 @@ class StaminaRecoveryPreset:
 class MultiRoundTask:
     task_id: str
     name: str
-    account_id: str
+    account_id: str | None = None
     task_version: int = 1
     execution_target: ExecutionTarget = field(default_factory=ExecutionTarget)
     character_id: str = ""
@@ -157,6 +157,7 @@ class AssistantSettings:
     max_wait_seconds: int = 60
     screenshot_retention_days: int = 7
     log_retention_days: int = 7
+    active_task_id: str = ""
 
 
 @dataclass(slots=True)
