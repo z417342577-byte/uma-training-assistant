@@ -163,6 +163,8 @@ $env:PYTHONPATH = "$PWD\src"
 
 支援卡实际扫描采用详情页逐张浏览：从列表点击首张卡进入 `サポートカード詳細`，读取卡名/类型/稀有度/突破后点击右箭头查看下一张；出现重复卡或离开详情页即停止，最后点击 `閉じる` 返回列表。扫描不会点击 `決定`。移动光标、点击箭头和关闭按钮都由 Steam 设备后端执行，Windows OCR 为详情页提供卡名辅助线索，视觉模型负责结构化抽取。
 
+本机 UI 识别素材包位于 `data\shared\assets-pack\uma-ui-<版本>`，由 `scripts/build_uma_ui_pack.py` 从实机参考截图裁剪生成，包含 `manifest.json`、`templates.json`、`layout.json` 和模板 PNG。当前只收录本助手流程实际需要的账号资料、育成编成入口、三类库存列表、支援卡详情、显示筛选／排序及体力道具界面；持有物仅保留育成训练消耗的 TP 恢复道具 `タフネス30`，不收录用于比赛的 RP 恢复道具或其他无关道具。程序通过 `UiPack` 读取素材包，并优先使用其中的导航点位；游戏衍生截图仍留在被 Git 忽略的 `data` 目录，不进入 GitHub 源码库。
+
 当前版本已增加 Windows DPAPI 本机凭据存储：在设置页输入的 API Key 使用当前 Windows 用户的 DPAPI 加密，保存在 `data\secrets`，界面和日志只显示是否已保存；环境变量仍作为备用来源。
 
 账号资料包格式示例位于 [docs/account-library-package-example.json](docs/account-library-package-example.json)。导入前会显示各分类数量并要求确认；未配置视觉模型时库存扫描会提示转到 AI 模型设置，比赛日程扫描仍保持独立暂停状态直到实机日历流程完成标定。

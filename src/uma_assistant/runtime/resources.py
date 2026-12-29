@@ -58,3 +58,11 @@ def bundled_image_convert_script() -> Path | None:
         return None
     candidate = resources / "ocr" / "convert_to_png.ps1"
     return candidate if candidate.is_file() else None
+
+
+def bundled_crop_script() -> Path | None:
+    resources = bundled_resources_directory()
+    if resources is None:
+        return None
+    candidate = resources / "ocr" / "crop_image.ps1"
+    return candidate if candidate.is_file() else None

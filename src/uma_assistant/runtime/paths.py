@@ -90,6 +90,10 @@ class AppPaths:
         return (self.application_root or self.root) / "runtime"
 
     @property
+    def shared_assets_dir(self) -> Path:
+        return self.root / "shared" / "assets-pack"
+
+    @property
     def exports_dir(self) -> Path:
         return self.root / "exports"
 
@@ -101,6 +105,7 @@ class AppPaths:
             self.reports_dir,
             self.cache_dir,
             self.runtime_dir,
+            self.shared_assets_dir,
             self.exports_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)

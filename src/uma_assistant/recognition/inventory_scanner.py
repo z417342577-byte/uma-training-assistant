@@ -70,6 +70,7 @@ class VisionInventoryScanner:
         settle_seconds: float = 1.2,
         model_name: str = "",
         ocr_engine=None,
+        ui_pack=None,
     ) -> None:
         self.llm_client = llm_client
         self.max_screens = max(1, int(max_screens))
@@ -77,6 +78,13 @@ class VisionInventoryScanner:
         self.settle_seconds = max(0.0, float(settle_seconds))
         self.model_name = model_name
         self.ocr_engine = ocr_engine
+        self.ui_pack = ui_pack
+
+    def _point(self, name: str, default: tuple[float, float]) -> NormalizedPoint:
+        if self.ui_pack is not None:
+            x, y = self.ui_pack.point(name, default)
+            return NormalizedPoint(x, y)
+        return NormalizedPoint(*default)
 
     @staticmethod
     def _int(value: Any, default: int = 0) -> int:
@@ -345,7 +353,7 @@ class VisionInventoryScanner:
         seen: set[str] = set()
         opened = False
         try:
-            backend.tap(SUPPORT_FIRST_CARD_TARGET)
+            backend.tap(self._point("support_list.first_card", (SUPPORT_FIRST_CARD_TARGET.x, SUPPORT_FIRST_CARD_TARGET.y)))
             time.sleep(self.settle_seconds)
             for index in range(self.max_screens):
                 captured = backend.capture_game_viewport()
@@ -392,12 +400,12 @@ class VisionInventoryScanner:
                 if index + 1 >= self.max_screens:
                     result.stopped_reason = "max_cards"
                     break
-                backend.tap(SUPPORT_NEXT_ARROW_TARGET)
+                backend.tap(self._point("support_detail.next_arrow", (SUPPORT_NEXT_ARROW_TARGET.x, SUPPORT_NEXT_ARROW_TARGET.y)))
                 time.sleep(self.settle_seconds)
         finally:
             if opened:
                 try:
-                    backend.tap(SUPPORT_DETAIL_CLOSE_TARGET)
+                    backend.tap(self._point("support_detail.close", (SUPPORT_DETAIL_CLOSE_TARGET.x, SUPPORT_DETAIL_CLOSE_TARGET.y)))
                     time.sleep(min(self.settle_seconds, 0.8))
                 except Exception as exc:
                     result.warnings.append(f"关闭支援卡详情页失败：{exc}")

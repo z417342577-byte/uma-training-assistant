@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from uma_assistant.data.account_library import AccountLibraryPackage, load_account_library_package
+from uma_assistant.assets.ui_pack import UiPack, UiPackError, load_ui_pack
 from uma_assistant.data.catalog import CatalogPackage, CatalogService, load_catalog_package
 from uma_assistant.data.database import Database
 from uma_assistant.data.repositories import (
@@ -91,6 +92,18 @@ class AppService:
         self.library_scanners: dict[str, Any] = {}
         self.stamina_workflow = StaminaWorkflow(self.stamina_inventory, self.stamina_usage)
         self._seed_bundled_catalog(bundled_catalog_path)
+
+    def ui_pack(self) -> UiPack | None:
+        if not hasattr(self, "_ui_pack_cache"):
+            self._ui_pack_cache = None
+            candidates = sorted(self.paths.shared_assets_dir.glob("uma-ui-*"), key=lambda item: item.name, reverse=True)
+            for candidate in candidates:
+                try:
+                    self._ui_pack_cache = load_ui_pack(candidate)
+                    break
+                except UiPackError:
+                    continue
+        return self._ui_pack_cache
 
     def _seed_bundled_catalog(self, explicit_path: str | Path | None) -> None:
         if self.catalog.active_version() is not None:
@@ -555,6 +568,7 @@ class AppService:
             max_screens=effective_max_screens,
             model_name=settings.llm_model,
             ocr_engine=WindowsOcrEngine(),
+            ui_pack=self.ui_pack(),
         )
         self.event_log.write("inventory_scan.started", "库存只读扫描开始", scan_type=scan_type, account_id=account_id)
         result = scanner.scan(scan_type, account_id, backend, self.paths.screenshots_dir)
