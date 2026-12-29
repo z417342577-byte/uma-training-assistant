@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import difflib
 import time
 import threading
+import unicodedata
 import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -60,6 +62,36 @@ class PreflightResult:
     warnings: list[str] = field(default_factory=list)
 
 
+def normalize_catalog_name(value: str) -> str:
+    return "".join(unicodedata.normalize("NFKC", str(value or "")).casefold().split())
+
+
+def compact_catalog_name(value: str) -> str:
+    """Normalize symbols, spacing and kana diacritics for OCR-tolerant matches."""
+    decomposed = unicodedata.normalize("NFKD", str(value or ""))
+    return "".join(
+        char.casefold()
+        for char in decomposed
+        if not unicodedata.combining(char) and char.isalnum()
+    )
+
+
+SUPPORT_COMMAND_LABELS = {
+    "speed": "速度",
+    "stamina": "耐力",
+    "power": "力量",
+    "guts": "根性",
+    "wisdom": "智力",
+    "friend": "友人",
+    "group": "团队",
+}
+
+
+def support_command_label(value: object) -> str:
+    text = str(value or "").strip()
+    return SUPPORT_COMMAND_LABELS.get(text.casefold(), text)
+
+
 @dataclass(slots=True)
 class AccountIdentityResult:
     status: str
@@ -99,6 +131,7 @@ class AppService:
         self.library_scanners: dict[str, Any] = {}
         self.stamina_workflow = StaminaWorkflow(self.stamina_inventory, self.stamina_usage)
         self._scan_control_lock = threading.RLock()
+        self._character_card_catalog_cache: list[dict[str, Any]] | None = None
         self._scan_control: ExecutionControl | None = None
         self._last_scan_control: dict[str, Any] | None = None
         self._task_control_lock = threading.RLock()
@@ -106,6 +139,10 @@ class AppService:
         self._task_control_task_id = ""
         self._last_task_control: dict[str, Any] | None = None
         self._seed_bundled_catalog(bundled_catalog_path)
+        try:
+            self.repair_support_card_labels()
+        except Exception as exc:
+            self.event_log.write("support_cards.label_repair_failed", "支援卡标签修正失败", error=str(exc))
 
     def begin_scan_control(self, scan_type: str) -> ExecutionControl:
         with self._scan_control_lock:
@@ -286,18 +323,27 @@ class AppService:
     def visual_fingerprint_index(self):
         from uma_assistant.recognition.image_analysis import VisualFingerprintIndex
 
-        path = self.paths.shared_icon_index_file
-        if path.is_file():
+        result = VisualFingerprintIndex()
+        catalog_index = self.paths.shared_icon_index_file.parent / "support-catalog.json"
+        for path in (catalog_index, self.paths.shared_icon_index_file):
+            if not path.is_file():
+                continue
             try:
-                return VisualFingerprintIndex.load(path)
+                loaded = VisualFingerprintIndex.load(path)
             except (OSError, ValueError, json.JSONDecodeError):
-                pass
-        return VisualFingerprintIndex()
+                continue
+            result.entries.update(loaded.entries)
+        return result
 
     def rebuild_library_fingerprint_index(self, account_id: str | None = None) -> dict[str, int]:
         from uma_assistant.recognition.image_analysis import VisualFingerprintIndex
 
-        existing = self.visual_fingerprint_index() if account_id else VisualFingerprintIndex()
+        existing = VisualFingerprintIndex()
+        if account_id and self.paths.shared_icon_index_file.is_file():
+            try:
+                existing = VisualFingerprintIndex.load(self.paths.shared_icon_index_file)
+            except (OSError, ValueError, json.JSONDecodeError):
+                existing = VisualFingerprintIndex()
         accounts = self.accounts.list()
         if account_id:
             accounts = [item for item in accounts if item["account_id"] == account_id]
@@ -387,17 +433,253 @@ class AppService:
         return executor.click(point, action_id=action_id, label=label or action_id)
 
     def _seed_bundled_catalog(self, explicit_path: str | Path | None) -> None:
-        if self.catalog.active_version() is not None:
-            return
         path = Path(explicit_path) if explicit_path is not None else bundled_catalog_package()
         if path is None or not path.is_file():
             return
         try:
             package = load_catalog_package(path)
+            active = self.catalog.active_version()
+            if active is not None:
+                info = self.catalog.version_info(active)
+                built_in_sources = {"bundled_seed", "utools+pure_db"}
+                if active == package.version or not info or info.get("source") not in built_in_sources:
+                    return
             self.catalog.import_package(package, confirm=True)
-            self.event_log.write("catalog.seeded", "已导入随应用分发的基础目录", version=package.version, items=len(package.items))
+            self._catalog_lookup_cache = None
+            self._support_catalog_fuzzy_cache = None
+            action = "catalog.updated" if active is not None else "catalog.seeded"
+            self.event_log.write(action, "已更新随应用分发的基础目录", version=package.version, items=len(package.items))
         except Exception as exc:
             self.event_log.write("catalog.seed_failed", "基础目录导入失败", error=str(exc), path=str(path))
+
+    def support_card_catalog_lookup(self) -> dict[str, Any]:
+        cached = getattr(self, "_catalog_lookup_cache", None)
+        if cached is not None:
+            return cached
+        lookup: dict[str, Any] = {}
+        for item in self.catalog.list_models("support_card"):
+            metadata = item.metadata
+            keys = [
+                item.canonical_name,
+                f"{metadata.get('title', '')}{metadata.get('character_name', '')}",
+            ]
+            for alias in item.aliases:
+                keys.append(alias)
+            for key in keys:
+                normalized = normalize_catalog_name(key)
+                if normalized:
+                    lookup.setdefault(normalized, item)
+        self._catalog_lookup_cache = lookup
+        return lookup
+
+    def _support_card_fuzzy_candidates(self) -> list[tuple[str, Any]]:
+        cached = getattr(self, "_support_catalog_fuzzy_cache", None)
+        if cached is not None:
+            return cached
+        candidates: list[tuple[str, Any]] = []
+        for item in self.catalog.list_models("support_card"):
+            metadata = item.metadata
+            raw_values = [
+                item.canonical_name,
+                f"{metadata.get('title', '')}{metadata.get('character_name', '')}",
+            ]
+            seen: set[str] = set()
+            for raw_value in raw_values:
+                compact = compact_catalog_name(raw_value)
+                if compact and compact not in seen:
+                    candidates.append((compact, item))
+                    seen.add(compact)
+        self._support_catalog_fuzzy_cache = candidates
+        return candidates
+
+    def match_support_card_catalog(self, display_name: str):
+        """Return an exact or uniquely high-scoring catalog/title match."""
+        exact = self.support_card_catalog_lookup().get(normalize_catalog_name(display_name))
+        if exact is not None:
+            return exact
+        query = compact_catalog_name(display_name)
+        if not query:
+            return None
+        scores: dict[str, tuple[float, Any]] = {}
+        for candidate, item in self._support_card_fuzzy_candidates():
+            if candidate == query:
+                score = 1.0
+            else:
+                score = difflib.SequenceMatcher(None, query, candidate).ratio()
+            previous = scores.get(item.internal_id)
+            if previous is None or score > previous[0]:
+                scores[item.internal_id] = (score, item)
+        ranked = sorted(scores.values(), key=lambda entry: entry[0], reverse=True)
+        if not ranked or ranked[0][0] < 0.82:
+            return None
+        if len(ranked) > 1 and ranked[0][0] - ranked[1][0] < 0.12:
+            return None
+        return ranked[0][1]
+
+    def canonicalize_support_card_fields(
+        self,
+        display_name: str,
+        rarity: str = "",
+        card_type: str = "",
+    ) -> tuple[str, str, str]:
+        """Use the catalog as the source of truth for known support cards."""
+        item = self.match_support_card_catalog(display_name)
+        if item is None:
+            return display_name, str(rarity or "").upper(), support_command_label(card_type)
+        metadata = item.metadata
+        canonical_rarity = str(metadata.get("rarity") or rarity or "").upper()
+        canonical_type = support_command_label(metadata.get("command") or card_type)
+        return item.canonical_name, canonical_rarity, canonical_type
+
+    def repair_support_card_labels(self, account_id: str | None = None) -> int:
+        accounts = self.accounts.list()
+        if account_id:
+            accounts = [account for account in accounts if account["account_id"] == account_id]
+        updated = 0
+        for account in accounts:
+            identifier = account["account_id"]
+            for card in self.account_library.list_support_cards(identifier):
+                display_name, rarity, card_type = self.canonicalize_support_card_fields(
+                    card.display_name,
+                    card.rarity,
+                    card.card_type,
+                )
+                if (
+                    display_name == card.display_name
+                    and rarity == str(card.rarity or "").upper()
+                    and card_type == support_command_label(card.card_type)
+                ):
+                    continue
+                card.display_name = display_name
+                card.rarity = rarity
+                card.card_type = card_type
+                self.account_library.upsert_support_card(card)
+                updated += 1
+        if updated:
+            self.event_log.write(
+                "support_cards.labels_repaired",
+                "已按目录修正支援卡名称、稀有度与类型",
+                updated=updated,
+            )
+        return updated
+
+    def character_card_catalog(self) -> list[dict[str, Any]]:
+        cached = getattr(self, "_character_card_catalog_cache", None)
+        if cached is not None:
+            return cached
+        path = bundled_catalog_package("character-cards.json")
+        items: list[dict[str, Any]] = []
+        if path is not None and path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8-sig"))
+                raw_items = data.get("items", []) if isinstance(data, dict) else []
+                items = [dict(item) for item in raw_items if isinstance(item, dict)]
+            except (OSError, json.JSONDecodeError):
+                items = []
+        self._character_card_catalog_cache = items
+        return items
+
+    def character_card_local_image(self, item: dict[str, Any]) -> Path | None:
+        relative = str(item.get("local_image") or "").strip()
+        if not relative:
+            return None
+        candidate = self.paths.root / relative
+        return candidate if candidate.is_file() else None
+
+    def match_character_card_catalog(
+        self,
+        display_name: str,
+        variant: str = "",
+        item_id: str = "",
+    ) -> dict[str, Any] | None:
+        """Match a scanned Uma name/skin pair to the bundled local avatar catalog."""
+        catalog = self.character_card_catalog()
+        if not catalog:
+            return None
+        raw_id = str(item_id or "").strip()
+        if raw_id:
+            for item in catalog:
+                if raw_id in {str(item.get("card_id", "")), str(item.get("dress_id", ""))}:
+                    return item
+
+        display = str(display_name or "").strip()
+        skin = str(variant or "").strip()
+        display_compact = compact_catalog_name(display)
+        skin_compact = compact_catalog_name(skin)
+        query_compacts = [
+            compact_catalog_name(f"{display}{skin}"),
+            compact_catalog_name(f"{skin}{display}"),
+        ]
+        query_compacts = [value for value in dict.fromkeys(query_compacts) if value]
+        if not query_compacts:
+            return None
+
+        def item_names(item: dict[str, Any]) -> set[str]:
+            values = {
+                compact_catalog_name(item.get("canonical_name", "")),
+                compact_catalog_name(
+                    f"{item.get('character_name', '')}{item.get('title', '')}"
+                ),
+            }
+            return {value for value in values if value}
+
+        for query in query_compacts:
+            matches = [item for item in catalog if query in item_names(item)]
+            unique = {str(item.get("card_id", "")): item for item in matches}
+            if len(unique) == 1:
+                return next(iter(unique.values()))
+
+        character_matches = [
+            item
+            for item in catalog
+            if display_compact and compact_catalog_name(item.get("character_name", "")) == display_compact
+        ]
+        if character_matches and skin_compact:
+            by_common_name = [
+                item
+                for item in character_matches
+                if compact_catalog_name(item.get("common_name", "")) == skin_compact
+            ]
+            if len(by_common_name) == 1:
+                return by_common_name[0]
+        base_markers = {"", "通常", "默认", "原皮", "原版"}
+        if character_matches and (not skin or skin in base_markers):
+            return min(
+                character_matches,
+                key=lambda item: (
+                    str(item.get("published_at") or ""),
+                    str(item.get("card_id") or ""),
+                ),
+            )
+
+        best_item: dict[str, Any] | None = None
+        best_score = 0.0
+        second_score = 0.0
+        for item in catalog:
+            names = item_names(item)
+            if not names:
+                continue
+            score = max(
+                difflib.SequenceMatcher(None, query, candidate).ratio()
+                for query in query_compacts
+                for candidate in names
+            )
+            if score > best_score:
+                second_score = best_score
+                best_score = score
+                best_item = item
+            elif score > second_score:
+                second_score = score
+        if best_item is not None and best_score >= 0.86 and best_score - second_score >= 0.08:
+            return best_item
+        return None
+
+    def catalog_local_image(self, metadata: dict[str, Any]) -> Path | None:
+        relative = str(metadata.get("local_image") or "").strip()
+        if not relative:
+            return None
+        candidate = self.paths.root / relative
+        return candidate if candidate.is_file() else None
 
     def settings(self) -> AssistantSettings:
         return self.settings_repo.get()
@@ -888,6 +1170,14 @@ class AppService:
         for item in package.characters:
             self.account_library.upsert_character(item)
         for item in package.support_cards:
+            display_name, rarity, card_type = self.canonicalize_support_card_fields(
+                item.display_name,
+                item.rarity,
+                item.card_type,
+            )
+            item.display_name = display_name
+            item.rarity = rarity
+            item.card_type = card_type
             self.account_library.upsert_support_card(item)
         for item in package.hall_of_fame:
             self.account_library.upsert_hall_of_fame(item)
@@ -1174,13 +1464,18 @@ class AppService:
         count = 0
         if result.scan_type == "support_cards":
             for item in result.records:
+                display_name, rarity, card_type = self.canonicalize_support_card_fields(
+                    item["display_name"],
+                    item.get("rarity", ""),
+                    item.get("card_type", ""),
+                )
                 self.account_library.upsert_support_card(
                     OwnedSupportCard(
                         account_id=account_id,
                         card_id=item["card_id"],
-                        display_name=item["display_name"],
-                        rarity=item.get("rarity", ""),
-                        card_type=item.get("card_type", ""),
+                        display_name=display_name,
+                        rarity=rarity,
+                        card_type=card_type,
                         level=item.get("level", 0),
                         limit_break=item.get("limit_break", 0),
                         fingerprint=item.get("fingerprint", ""),
@@ -1231,6 +1526,12 @@ class AppService:
         package: CatalogPackage = load_catalog_package(path)
         diff = self.catalog.import_package(package, confirm=confirm)
         self.event_log.write("catalog.imported", "目录数据包已导入", version=package.version, confirm=confirm)
+        self._catalog_lookup_cache = None
+        self._support_catalog_fuzzy_cache = None
+        try:
+            self.repair_support_card_labels()
+        except Exception as exc:
+            self.event_log.write("support_cards.label_repair_failed", "支援卡标签修正失败", error=str(exc))
         return diff
 
     def dashboard(self) -> dict[str, Any]:

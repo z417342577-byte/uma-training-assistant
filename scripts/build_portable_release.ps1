@@ -86,8 +86,15 @@ $env:UMA_RESOURCES_SOURCE = Join-Path $Root "resources"
 $env:UMA_RESOURCES_DEST = Join-Path $Payload "resources"
 & $ProjectPython -c "import os, shutil; shutil.copytree(os.environ['UMA_RESOURCES_SOURCE'], os.environ['UMA_RESOURCES_DEST'], ignore=shutil.ignore_patterns('__pycache__','*.pyc'))"
 if ($LASTEXITCODE) { throw "内置目录资源打包失败" }
+$CatalogAssetsSource = Join-Path $Root "data\catalog-assets"
+if (Test-Path -LiteralPath $CatalogAssetsSource) {
+    $env:UMA_CATALOG_ASSETS_SOURCE = $CatalogAssetsSource
+    $env:UMA_CATALOG_ASSETS_DEST = Join-Path $Payload "data\catalog-assets"
+    & $ProjectPython -c "import os, shutil; shutil.copytree(os.environ['UMA_CATALOG_ASSETS_SOURCE'], os.environ['UMA_CATALOG_ASSETS_DEST'], dirs_exist_ok=True)"
+    if ($LASTEXITCODE) { throw "本地卡图与马娘头像资源打包失败" }
+}
 
-& $ProjectPython "scripts\build_release.py" --artifact-dir $Payload --version $Version --base-url $BaseUrl --relative-urls --executable "python\pythonw.exe" --selftest-file "python\pythonw.exe" --selftest-file "python\Lib\site-packages\numpy\__init__.py" --selftest-file "python\Lib\site-packages\cv2\__init__.py" --selftest-file "python\Lib\site-packages\PIL\__init__.py" --selftest-file "app\uma_assistant\__main__.py" --selftest-file "app\uma_assistant\recognition\image_analysis.py" --selftest-file "resources\catalog\base-catalog.json" --selftest-file "resources\ocr\windows_ocr.ps1" --selftest-file "resources\ocr\convert_to_png.ps1" --selftest-file "resources\ocr\crop_image.ps1" --launch-executable "python\pythonw.exe" --launch-arg=-m --launch-arg uma_assistant --output-dir $Release
+& $ProjectPython "scripts\build_release.py" --artifact-dir $Payload --version $Version --base-url $BaseUrl --relative-urls --executable "python\pythonw.exe" --selftest-file "python\pythonw.exe" --selftest-file "python\Lib\site-packages\numpy\__init__.py" --selftest-file "python\Lib\site-packages\cv2\__init__.py" --selftest-file "python\Lib\site-packages\PIL\__init__.py" --selftest-file "app\uma_assistant\__main__.py" --selftest-file "app\uma_assistant\recognition\image_analysis.py" --selftest-file "resources\catalog\base-catalog.json" --selftest-file "resources\catalog\character-cards.json" --selftest-file "resources\ocr\windows_ocr.ps1" --selftest-file "resources\ocr\convert_to_png.ps1" --selftest-file "resources\ocr\crop_image.ps1" --launch-executable "python\pythonw.exe" --launch-arg=-m --launch-arg uma_assistant --output-dir $Release
 if ($LASTEXITCODE) { throw "运行时清单构建失败" }
 
 Copy-Item -LiteralPath (Join-Path $NativeDir "uma-bootstrap.exe") -Destination (Join-Path $Release "UmaBootstrap.exe") -Force

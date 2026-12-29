@@ -156,7 +156,7 @@ class VisionInventoryScanner:
         basis = "|".join(
             [
                 scan_type,
-                str(entry.get("display_name", "")),
+                str(entry.get("display_name") or entry.get("character_name") or entry.get("name") or ""),
                 str(entry.get("rarity", "")),
                 str(entry.get("variant", "")),
                 str(entry.get("card_type", "")),
@@ -165,10 +165,15 @@ class VisionInventoryScanner:
         return f"scan_{scan_type}_{hashlib.sha1(basis.encode('utf-8')).hexdigest()[:12]}"
 
     def _normalize_entry(self, scan_type: str, entry: dict[str, Any]) -> dict[str, Any] | None:
+        name_keys = (
+            ("character_name", "display_name", "name", "card_name", "title", "visual_description", "description")
+            if scan_type == "characters"
+            else ("display_name", "name", "card_name", "title", "visual_description", "description")
+        )
         name_source = next(
             (
                 entry.get(key)
-                for key in ("display_name", "name", "card_name", "title", "visual_description", "description")
+                for key in name_keys
                 if entry.get(key)
             ),
             "",
@@ -207,10 +212,14 @@ class VisionInventoryScanner:
                 (entry.get(key) for key in ("limit_break", "limit_break_count", "limitBreak", "uncap", "uncap_level", "breaks") if entry.get(key) is not None),
                 0,
             )
+            variant_source = next(
+                (entry.get(key) for key in ("variant", "skin", "skin_name", "costume", "outfit", "title") if entry.get(key)),
+                "",
+            )
             return {
                 **common,
                 "item_id": str(entry.get("item_id", "")).strip() or self._generated_id(scan_type, entry),
-                "variant": str(entry.get("variant", "")).strip(),
+                "variant": str(variant_source).strip(),
                 "limit_break": max(0, self._int(limit_break)),
             }
         if scan_type == "hall_of_fame":
@@ -250,6 +259,15 @@ class VisionInventoryScanner:
                 '{"page_type":"support_card_list","support_cards":[{"display_name":"日文卡名或画面描述","rarity":"SSR/SR/R","card_type":"类型","level":0,"limit_break":0,"confidence":0.0}],"has_more":true,"confidence":0.0}。'
             )
             user = "提取左侧网格中所有基本完整可见的支援卡，忽略右侧菜单。必须返回 support_cards 数组。"
+        elif scan_type == "characters":
+            system = (
+                "你是《赛马娘》日语客户端的育成马娘列表视觉抽取器。只读取当前屏幕完整可见的育成马娘卡片。"
+                "同一角色的不同服装必须作为独立条目输出：display_name 填马娘本名，variant 填方括号内的皮肤/衣装标题（保留方括号），例如 display_name=スペシャルウィーク、variant=[スペシャルドリーマー]。"
+                "如果画面只把完整标题和角色名连在一起，也要拆成马娘本名与皮肤标题；看不清的 variant 留空，不能猜。"
+                "只返回紧凑 JSON，不要 Markdown、推理过程或解释。固定结构："
+                '{"page_type":"character_list","characters":[{"item_id":"","display_name":"马娘本名","variant":"[皮肤标题]","rarity":"1/2/3","limit_break":0,"confidence":0.0}],"has_more":true,"confidence":0.0}。'
+            )
+            user = "提取当前屏幕中所有完整可见的育成马娘，并把马娘本名与皮肤名分别写入 display_name 和 variant。"
         else:
             user = f"提取当前屏幕中所有完整可见的{spec['title']}条目，并严格返回 JSON。"
         return system, user

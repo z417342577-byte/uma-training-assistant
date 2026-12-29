@@ -1,10 +1,35 @@
-# 内置技能与白因子目录
+# 内置技能、白因子与支援卡目录
 
-本目录保存经过整理、允许随项目一起分发的技能与白色因子基础目录。它与用户本机运行数据分离：
+本目录保存由公开页面抓取并规范化的基础目录，随源码、运行时包和安装包分发：
 
-- `resources/catalog/*.json`：进入 Git 源码仓库，并随运行时组件包和安装包分发。
-- `<应用根目录>/data/`：用户账号、运行时更新结果、原始抓取快照、差异与回滚备份，不进入 Git。
+```text
+技能：1031 条       来源 U-tools /skills
+支援卡：427 条      来源 U-tools /supports/rankings/friendship
+育成马娘：278 条    来源 U-tools /cards
+白因子：606 条      来源 pure-db /ja-jp/search
+  共通技能因子：473
+  比赛因子：37
+  剧情因子：35
+  其他因子：61
+```
 
-当前 `base-catalog.json` 是可被程序正确读取的初始占位包，尚未包含真实抓取内容。机器人完成技能／白因子抓取后，用新版本规范化数据替换或新增数据包，并同步更新 `version`、来源和哈希。
+- `base-catalog.json`：可由 `CatalogService` 直接导入的规范化目录包。
+- `character-cards.json`：育成马娘本名、皮肤标题、角色卡编号与本地头像映射。
+- 原始 HTML 快照与运行记录位于被 Git 忽略的 `data/catalog-bot`。
+- 支援卡图片属于第三方游戏图像，不放入 Git；抓取器默认下载到 `data/catalog-assets/support-cards`。
+- 育成马娘头像同样缓存到 `data/catalog-assets/character-cards`，由安装包构建脚本一并打包。
 
-数据包格式与 `docs/catalog-package-example.json` 一致。原始网页 HTML 等大体积第三方快照默认不放入本目录；需要随版本分发时，应先确认体积和再分发许可。
+重新抓取：
+
+```powershell
+$env:PYTHONPATH = "$PWD\src"
+.\.venv\Scripts\python.exe -X utf8 .\scripts\fetch_catalog_bot.py --version 2026.12.30.2
+```
+
+仅更新目录、不下载图片时添加 `--skip-images`。抓取器会检查 robots.txt、缓存页面、使用 ETag／Last-Modified、限频并支持图片断点续传。
+
+更新育成马娘目录与头像：
+
+```powershell
+.\\.venv\\Scripts\\python.exe -X utf8 .\\scripts\\fetch_character_cards.py
+```

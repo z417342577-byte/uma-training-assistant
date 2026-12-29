@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -27,6 +28,341 @@ class DesktopSmokeTests(unittest.TestCase):
                 for page_id in expected:
                     app.show_page(page_id)
                     app.update_idletasks()
+            finally:
+                app.destroy()
+        finally:
+            shutil.rmtree(temp_path, ignore_errors=True)
+
+    def test_all_pages_remain_accessible_at_minimum_window_size(self) -> None:
+        from uma_assistant.ui import DesktopApp
+
+        temp_path = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        temp_path.mkdir(parents=True)
+        try:
+            app = DesktopApp(AppService(AppPaths(temp_path)))
+            app.attributes("-alpha", 0.0)
+            app.geometry("1100x700+0+0")
+            try:
+                app.update()
+                for page_id, page in app.pages.items():
+                    app.show_page(page_id)
+                    app.update()
+                    viewport = app.page_viewports[page_id]
+                    self.assertFalse(
+                        viewport.h_scroll.winfo_ismapped(),
+                        f"{page_id} 在最小窗口下仍需要横向滚动",
+                    )
+                    self.assertLessEqual(page.winfo_reqwidth(), viewport.canvas.winfo_width() + 1)
+                    if page.winfo_reqheight() > viewport.canvas.winfo_height() + 1:
+                        self.assertTrue(
+                            viewport.v_scroll.winfo_ismapped(),
+                            f"{page_id} 内容超出窗口但纵向滚动条未显示",
+                        )
+                app.show_page("settings")
+                app.update()
+                viewport = app.page_viewports["settings"]
+                viewport.canvas.yview_moveto(1.0)
+                app.update()
+                self.assertGreaterEqual(viewport.canvas.yview()[1], 0.99)
+            finally:
+                app.destroy()
+        finally:
+            shutil.rmtree(temp_path, ignore_errors=True)
+
+    def test_support_card_grid_paginates_filters_and_caches_thumbnail(self) -> None:
+        import tkinter as tk
+
+        from PIL import Image
+
+        from uma_assistant.ui.card_grid import CardGridView, CardViewItem
+
+        temp_path = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        temp_path.mkdir(parents=True)
+        try:
+            source = temp_path / "card.png"
+            Image.new("RGBA", (300, 400), (120, 60, 20, 255)).save(source)
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                grid = CardGridView(root, temp_path / "cache", page_size=2, columns=2)
+                grid.set_items(
+                    [
+                        CardViewItem("a", "[卡一] 速度", "SSR · 速度", "SSR", source, metadata={"rarity": "SSR", "command": "速度"}),
+                        CardViewItem("b", "[卡二] 耐力", "SR · 耐力", "SR", source, metadata={"rarity": "SR", "command": "耐力"}),
+                        CardViewItem("c", "[卡三] 力量", "R · 力量", "R", source, metadata={"rarity": "R", "command": "力量"}),
+                    ]
+                )
+                grid.update_idletasks()
+                self.assertEqual(len(grid._cards), 2)
+                self.assertEqual(grid.page_label.cget("text"), "1 / 2")
+                grid._change_page(1)
+                self.assertEqual(list(grid._cards), ["c"])
+                grid.search_var.set("速度")
+                grid._apply_filter()
+                self.assertEqual([item.key for item in grid._filtered], ["a"])
+                grid.clear_selection()
+                grid._toggle("a")
+                self.assertEqual([item.key for item in grid.selected_items()], ["a"])
+                deadline = time.time() + 5
+                while time.time() < deadline and not (temp_path / "cache" / "support_cards" / "a.png").is_file():
+                    root.update()
+                    time.sleep(0.05)
+                self.assertTrue((temp_path / "cache" / "support_cards" / "a.png").is_file())
+            finally:
+                root.destroy()
+        finally:
+            shutil.rmtree(temp_path, ignore_errors=True)
+
+    def test_support_card_list_attaches_visible_row_thumbnails_lazily(self) -> None:
+        import tkinter as tk
+        from tkinter import ttk
+
+        from PIL import Image
+
+        from uma_assistant.ui.card_grid import CardViewItem, TreeThumbnailLoader
+        from uma_assistant.ui.theme import configure_styles
+
+        temp_path = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        temp_path.mkdir(parents=True)
+        try:
+            source = temp_path / "card.png"
+            Image.new("RGBA", (300, 400), (120, 60, 20, 255)).save(source)
+            root = tk.Tk()
+            root.withdraw()
+            configure_styles(root)
+            try:
+                tree = ttk.Treeview(
+                    root,
+                    columns=("name",),
+                    show=("tree", "headings"),
+                    height=6,
+                    style="SupportCard.Treeview",
+                )
+                tree.heading("#0", text="卡面")
+                tree.heading("name", text="卡名")
+                tree.pack()
+                tree.insert("", "end", iid="0", values=("[卡一] 速度",))
+                tree.insert("", "end", iid="1", values=("[卡二] 耐力",))
+                loader = TreeThumbnailLoader(tree, temp_path / "cache")
+                loader.set_items(
+                    [
+                        CardViewItem("a", "[卡一] 速度", "SSR · 速度", "SSR", source),
+                        CardViewItem("b", "[卡二] 耐力", "SR · 耐力", "SR", source),
+                    ]
+                )
+                deadline = time.time() + 5
+                while time.time() < deadline:
+                    root.update()
+                    if loader._images.get("0") is not None and loader._images.get("1") is not None:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue((temp_path / "cache" / "support_cards_list" / "a.png").is_file())
+                self.assertTrue((temp_path / "cache" / "support_cards_list" / "b.png").is_file())
+                self.assertTrue(tree.item("0", "image"))
+                self.assertTrue(tree.item("1", "image"))
+                loader.destroy()
+            finally:
+                root.destroy()
+        finally:
+            shutil.rmtree(temp_path, ignore_errors=True)
+
+    def test_support_deck_editor_friend_catalog_filter_and_round_trip(self) -> None:
+        from uma_assistant.domain.models import OwnedSupportCard
+        from uma_assistant.ui import DesktopApp
+
+        temp_path = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        temp_path.mkdir(parents=True)
+        try:
+            service = AppService(AppPaths(temp_path))
+            account_id = service.accounts.create("编成测试")
+            catalog_models = service.catalog.list_models("support_card")[:8]
+            for index, model in enumerate(catalog_models[:6]):
+                service.account_library.upsert_support_card(
+                    OwnedSupportCard(
+                        account_id=account_id,
+                        card_id=f"own_{index}",
+                        display_name=model.canonical_name,
+                        rarity=str(model.metadata.get("rarity", "")),
+                        card_type=str(model.metadata.get("command", "")),
+                        level=50,
+                        limit_break=4,
+                    )
+                )
+            app = DesktopApp(service)
+            app.withdraw()
+            try:
+                app.show_page("formations")
+                app.update_idletasks()
+                page = app.pages["formations"]
+                self.assertEqual(len(page.support_deck._frames), 6)
+                self.assertEqual(len(page._support_owned_view_items), 6)
+                for index in range(5):
+                    page._activate_support_picker_item(page.support_grid._items[index])
+                self.assertEqual(len(page.support_deck.own_choices()), 5)
+
+                page._set_support_library_mode("friend")
+                self.assertEqual(len(page.support_grid._items), 427)
+                rarity_counts: dict[str, int] = {}
+                for rarity in ("SSR", "SR", "R"):
+                    page._set_support_rarity_filter(rarity)
+                    rarity_counts[rarity] = len(page.support_grid._items)
+                    self.assertTrue(all(item.badge == rarity for item in page.support_grid._items))
+                self.assertEqual(sum(rarity_counts.values()), 427)
+                page._set_support_rarity_filter("全部")
+                own_names = {choice.display_name for choice in page.support_deck.own_choices()}
+                friend_item = next(item for item in page.support_grid._items if item.title not in own_names)
+                page._activate_support_picker_item(friend_item)
+                self.assertIsNotNone(page.support_deck.friend_choice())
+
+                page._save_support_formation()
+                presets = service.formations.list_support(account_id)
+                self.assertEqual(len(presets), 1)
+                self.assertEqual(presets[0].metadata.get("schema"), "uma.support_formation.v2")
+                self.assertEqual(len(presets[0].own_card_ids), 5)
+
+                page._clear_support_deck()
+                page.support_formation_combo.set(next(iter(page._support_formation_map)))
+                page._load_selected_support_formation()
+                self.assertEqual(len(page.support_deck.own_choices()), 5)
+                self.assertIsNotNone(page.support_deck.friend_choice())
+            finally:
+                app.destroy()
+        finally:
+            shutil.rmtree(temp_path, ignore_errors=True)
+
+    def test_runtime_preview_follows_detected_landscape_and_portrait_orientation(self) -> None:
+        from uma_assistant.devices.base import CapturedViewport
+        from uma_assistant.ui import DesktopApp
+
+        class FakeBackend:
+            def __init__(self, width: int, height: int) -> None:
+                self.width = width
+                self.height = height
+
+            def capture_game_viewport(self):
+                return CapturedViewport(
+                    self.width,
+                    self.height,
+                    self.width * 4,
+                    "bgra",
+                    bytes([255, 0, 0, 255]) * (self.width * self.height),
+                )
+
+        temp_path = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        temp_path.mkdir(parents=True)
+        try:
+            service = AppService(AppPaths(temp_path))
+            app = DesktopApp(service)
+            app.attributes("-alpha", 0.0)
+            app.geometry("1240x800+0+0")
+            try:
+                app.show_page("runtime")
+                app.update()
+                page = app.pages["runtime"]
+
+                service.connect_startup_backend = lambda: (FakeBackend(640, 360), None)
+                page._refresh_screen()
+                app.update()
+                self.assertEqual(page.detected_display_mode, "landscape")
+                self.assertEqual(int(page.preview_panel.cget("width")), 360)
+                self.assertIn("横屏", page.screen_status.cget("text"))
+                self.assertGreater(page.preview_image.width(), page.preview_image.height())
+                self.assertLessEqual(page.preview_image.width(), page.preview_label.winfo_width())
+
+                service.connect_startup_backend = lambda: (FakeBackend(360, 640), None)
+                page._refresh_screen()
+                app.update()
+                self.assertEqual(page.detected_display_mode, "portrait")
+                self.assertEqual(int(page.preview_panel.cget("width")), 260)
+                self.assertIn("竖屏", page.screen_status.cget("text"))
+                self.assertGreater(page.preview_image.height(), page.preview_image.width())
+                self.assertLessEqual(page.preview_image.height(), page.preview_label.winfo_height())
+            finally:
+                app.destroy()
+        finally:
+            shutil.rmtree(temp_path, ignore_errors=True)
+
+    def test_task_page_dropdowns_select_character_skin_and_scenario(self) -> None:
+        from PIL import Image
+
+        from uma_assistant.domain.models import OwnedCharacterCard
+        from uma_assistant.ui import DesktopApp
+
+        temp_path = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        temp_path.mkdir(parents=True)
+        try:
+            service = AppService(AppPaths(temp_path))
+            account_id = service.accounts.create("任务选择测试")
+            service.set_current_account(account_id)
+            service.account_library.upsert_character(
+                OwnedCharacterCard(
+                    account_id=account_id,
+                    item_id="char_special",
+                    display_name="スペシャルウィーク",
+                    rarity="3",
+                    variant="[スペシャルドリーマー]",
+                )
+            )
+            service.account_library.upsert_character(
+                OwnedCharacterCard(
+                    account_id=account_id,
+                    item_id="char_verxina",
+                    display_name="[青藍なるアネモネ] ヴィルシーナ",
+                    rarity="3",
+                    variant="",
+                )
+            )
+            avatar_dir = temp_path / "catalog-assets" / "character-cards"
+            avatar_dir.mkdir(parents=True, exist_ok=True)
+            Image.new("RGBA", (128, 160), (180, 90, 120, 255)).save(avatar_dir / "100101.png")
+            Image.new("RGBA", (128, 160), (90, 130, 180, 255)).save(avatar_dir / "109010.png")
+
+            app = DesktopApp(service)
+            app.attributes("-alpha", 0.0)
+            app.geometry("1240x800+0+0")
+            try:
+                app.show_page("tasks")
+                app.update()
+                page = app.pages["tasks"]
+                self.assertEqual(len(page.character_dropdown.options), 2)
+                self.assertEqual(len(page.scenario_dropdown.options), 15)
+
+                page.scenario_dropdown.open_popup()
+                app.update()
+                tree = page.scenario_dropdown._popup_tree
+                self.assertIsNotNone(tree)
+                index = next(
+                    index
+                    for index, option in enumerate(page.scenario_dropdown._popup_filtered)
+                    if option.value == "grand_masters"
+                )
+                tree.selection_set(str(index))
+                app.update()
+                self.assertEqual(page.vars["scenario_id"].get(), "grand_masters")
+                self.assertIn("グランドマスターズ", page.scenario_dropdown.button.cget("text"))
+
+                page.character_dropdown.open_popup()
+                app.update()
+                tree = page.character_dropdown._popup_tree
+                self.assertIsNotNone(tree)
+                deadline = time.time() + 4
+                while time.time() < deadline:
+                    app.update()
+                    if page.character_dropdown._popup_loader is None or len(page.character_dropdown._popup_loader._images) >= 2:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(len(page.character_dropdown._popup_filtered), 2)
+                self.assertEqual(len(page.character_dropdown._popup_loader._images), 2)
+                index = next(
+                    index
+                    for index, option in enumerate(page.character_dropdown._popup_filtered)
+                    if option.value == "char_special"
+                )
+                tree.selection_set(str(index))
+                app.update()
+                self.assertEqual(page.vars["character_id"].get(), "char_special")
+                self.assertIn("スペシャルウィーク", page.character_dropdown.button.cget("text"))
+                self.assertIn("スペシャルドリーマー", page.character_dropdown.button.cget("text"))
             finally:
                 app.destroy()
         finally:

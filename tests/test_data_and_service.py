@@ -76,6 +76,44 @@ class DataAndServiceTests(unittest.TestCase):
         index = self.service.visual_fingerprint_index()
         self.assertEqual(index.entries["support:" + self.account_id + ":support_1"].label, "速度卡")
 
+    def test_support_card_labels_use_catalog_rarity_and_type(self) -> None:
+        self.service.account_library.upsert_support_card(
+            OwnedSupportCard(
+                account_id=self.account_id,
+                card_id="support_bad_labels",
+                display_name="[AsifGuided]エフフォーリア",
+                rarity="SR",
+                card_type="友人",
+                level=50,
+                limit_break=4,
+            )
+        )
+        updated = self.service.repair_support_card_labels(self.account_id)
+        self.assertEqual(updated, 1)
+        card = self.service.account_library.list_support_cards(self.account_id)[0]
+        self.assertEqual(card.display_name, "[As if Guided] エフフォーリア")
+        self.assertEqual(card.rarity, "SSR")
+        self.assertEqual(card.card_type, "速度")
+        self.assertEqual(
+            self.service.canonicalize_support_card_fields("[『フレフレ、ツヨシ！』]ツルマルツヨシ", "SSR", "力量"),
+            ("[『フレフレ、ツヨシ！』] ツルマルツヨシ", "SR", "根性"),
+        )
+
+    def test_character_card_catalog_matches_skin_name_and_local_avatar(self) -> None:
+        catalog = self.service.character_card_catalog()
+        self.assertEqual(len(catalog), 278)
+        match = self.service.match_character_card_catalog("スペシャルウィーク", "[スペシャルドリーマー]")
+        self.assertIsNotNone(match)
+        self.assertEqual(match["card_id"], "100101")
+        self.assertEqual(match["dress_id"], "100101")
+        image_path = self.paths.root / "catalog-assets" / "character-cards" / "100101.png"
+        image_path.parent.mkdir(parents=True, exist_ok=True)
+        image_path.write_bytes(b"avatar")
+        self.assertEqual(self.service.character_card_local_image(match), image_path)
+        combined = self.service.match_character_card_catalog("[青藍なるアネモネ] ヴィルシーナ")
+        self.assertIsNotNone(combined)
+        self.assertEqual(combined["dress_id"], "109010")
+
     def test_accounts_are_isolated_in_stamina_inventory(self) -> None:
         from uma_assistant.domain.models import StaminaItemStock
 
@@ -171,6 +209,43 @@ class DataAndServiceTests(unittest.TestCase):
         self.assertEqual(self.service.catalog.active_version(), "2026.12.29.1")
         self.assertEqual(self.service.catalog.counts(), {"skill": 1})
 
+    def test_support_card_lookup_recovers_ocr_variants_without_ambiguous_matches(self) -> None:
+        package_path = self.temp_path / "support-match-v1.json"
+        package_path.write_text(
+            json.dumps(
+                {
+                    "version": "support-match-v1",
+                    "source": "imported_package",
+                    "items": [
+                        {
+                            "internal_id": "support_card_1",
+                            "canonical_japanese_name": "[Zirkus der Träume] エイシンフラッシュ",
+                            "category": "support_card",
+                            "metadata": {"title": "[Zirkus der Träume]", "character_name": "エイシンフラッシュ"},
+                        },
+                        {
+                            "internal_id": "support_card_2",
+                            "canonical_japanese_name": "[デッド・エンド【通せん坊】] ジャングルポケット",
+                            "category": "support_card",
+                            "metadata": {"title": "[デッド・エンド【通せん坊】]", "character_name": "ジャングルポケット"},
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        self.service.import_catalog_package(package_path, confirm=True)
+        self.assertEqual(
+            self.service.match_support_card_catalog("[ZirkusderTraume]エイシンフラッシュ").internal_id,
+            "support_card_1",
+        )
+        self.assertEqual(
+            self.service.match_support_card_catalog("[テッド・エンド【通せん坊】]ジャングルポケット").internal_id,
+            "support_card_2",
+        )
+        self.assertIsNone(self.service.match_support_card_catalog("[全く別のカード]別のキャラクター"))
+
     def test_bundled_catalog_seeds_empty_runtime_and_does_not_overwrite_user_update(self) -> None:
         seeded_root = self.temp_path / "seeded-app"
         bundled_path = self.temp_path / "bundled.json"
@@ -208,6 +283,36 @@ class DataAndServiceTests(unittest.TestCase):
         seeded_service.import_catalog_package(update_path, confirm=True)
         restarted = AppService(AppPaths(seeded_root), bundled_catalog_path=bundled_path)
         self.assertEqual(restarted.catalog.active_version(), "user-2")
+
+    def test_new_builtin_catalog_replaces_old_builtin_version(self) -> None:
+        seeded_root = self.temp_path / "builtin-upgrade-app"
+        version_one = self.temp_path / "builtin-v1.json"
+        version_two = self.temp_path / "builtin-v2.json"
+        for path, version, item_id in (
+            (version_one, "builtin-1", "skill_old"),
+            (version_two, "builtin-2", "skill_new"),
+        ):
+            path.write_text(
+                json.dumps(
+                    {
+                        "version": version,
+                        "source": "utools+pure_db",
+                        "items": [
+                            {
+                                "internal_id": item_id,
+                                "canonical_japanese_name": "基礎スキル",
+                                "category": "skill",
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+        AppService(AppPaths(seeded_root), bundled_catalog_path=version_one)
+        upgraded = AppService(AppPaths(seeded_root), bundled_catalog_path=version_two)
+        self.assertEqual(upgraded.catalog.active_version(), "builtin-2")
+        self.assertEqual([item.internal_id for item in upgraded.catalog.list_models("skill")], ["skill_new"])
 
 
 if __name__ == "__main__":

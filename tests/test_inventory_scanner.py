@@ -98,6 +98,32 @@ class InventoryScannerTests(unittest.TestCase):
             scanner.scan("characters", "acc_1", backend, self.root / "screens")
         self.assertEqual(backend.scrolls, [])
 
+    def test_character_scan_keeps_character_name_and_skin_title_separate(self) -> None:
+        backend = FakeBackend()
+        llm = FakeSequenceLlm(
+            [
+                {
+                    "page_type": "character_list",
+                    "has_more": False,
+                    "characters": [
+                        {
+                            "character_name": "スペシャルウィーク",
+                            "variant": "[スペシャルドリーマー]",
+                            "rarity": "3",
+                            "limit_break": 4,
+                        }
+                    ],
+                }
+            ]
+        )
+        result = VisionInventoryScanner(llm, settle_seconds=0).scan(
+            "characters", "acc_1", backend, self.root / "screens"
+        )
+        self.assertEqual(len(result.records), 1)
+        self.assertEqual(result.records[0]["display_name"], "スペシャルウィーク")
+        self.assertEqual(result.records[0]["variant"], "[スペシャルドリーマー]")
+        self.assertIn("皮肤/衣装标题", llm.calls[0]["system_prompt"])
+
     def test_accepts_alias_response_keys_and_visual_descriptions(self) -> None:
         backend = FakeBackend()
         llm = FakeSequenceLlm(

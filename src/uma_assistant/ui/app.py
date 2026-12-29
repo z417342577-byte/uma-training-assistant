@@ -9,19 +9,22 @@ import sys
 import threading
 import uuid
 from datetime import datetime
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from tkinter import filedialog, messagebox, simpledialog
 import tkinter as tk
 from tkinter import ttk
 
 from uma_assistant.data.catalog import load_catalog_package
 from uma_assistant.domain.enums import NoItemPolicy, SelectionMode, StaminaTriggerMode
-from uma_assistant.domain.layout import display_mode_label, normalize_display_mode
+from uma_assistant.domain.layout import display_mode_label, normalize_display_mode, viewport_display_mode
 from uma_assistant.domain.models import (
     AssistantSettings,
     DeviceProfile,
     ExecutionTarget,
     HallOfFameEntry,
+    InheritanceFormationPreset,
     MultiRoundTask,
     OwnedCharacterCard,
     OwnedSupportCard,
@@ -31,13 +34,142 @@ from uma_assistant.domain.models import (
     StaminaItemRule,
     StaminaItemStock,
     StaminaRecoveryPreset,
+    SupportFormationPreset,
 )
 from uma_assistant.service import AppService
+from uma_assistant.ui.card_grid import CardGridView, CardViewItem, TreeThumbnailLoader
 from uma_assistant.runtime.screenshots import save_bgra_bmp, save_bgra_png
 from uma_assistant.runtime.control import RunStopped
 from uma_assistant.ui.theme import COLORS, configure_styles
+from uma_assistant.ui.support_deck import SupportCardChoice, SupportDeckPanel
 from uma_assistant.version import APP_NAME, VERSION
 from uma_assistant.workflows.account_identification import AccountIdentificationWorkflow, account_identification_steps
+
+
+SUPPORT_TYPE_LABELS = {
+    "speed": "速度",
+    "stamina": "耐力",
+    "power": "力量",
+    "guts": "根性",
+    "wisdom": "智力",
+    "friend": "友人",
+    "group": "团队",
+}
+
+
+def support_type_label(value: object) -> str:
+    text = str(value or "").strip()
+    return SUPPORT_TYPE_LABELS.get(text.casefold(), text)
+
+
+TASK_SCENARIOS = [
+    ("ura_finals", "新設！URAファイナルズ", "URA"),
+    ("aoharu", "アオハル杯～輝け、チームの絆～", "アオハル杯"),
+    ("climax", "Make a new track!!～クライマックス開幕～", "クライマックス"),
+    ("grand_live", "つなげ、照らせ、ひかれ。私たちのグランドライブ", "グランドライブ"),
+    ("grand_masters", "グランドマスターズ-継ぐ者達へ-", "グランドマスターズ"),
+    ("project_l_arc", "Reach for the stars プロジェクトL'Arc", "プロジェクトL'Arc"),
+    ("uaf", "U.A.F. Ready GO! ～アスリートのキラメキ～", "U.A.F."),
+    ("harvest_festival", "収穫ッ！満腹ッ！大豊食祭", "大豊食祭"),
+    ("mecha_uma", "走れ！メカウマ娘-夢繋ぐ発明-", "メカウマ娘"),
+    ("twinkle_legends", "The Twinkle Legends", "TTL"),
+    ("island", "無人島へようこそ-DESIGN YOUR ISLAND-", "無人島"),
+    ("onsen", "ごくらく♪ゆこま温泉郷", "温泉郷"),
+    ("beyond_dreams", "Beyond Dreams 共に前へ、共に光を", "Beyond Dreams"),
+    ("tresen_ken", "らっしゃい！トレセン軒～恩返し、始めました～", "トレセン軒"),
+    ("shundai_sai", "朋、史解き ―午式駿大祭―", "駿大祭"),
+]
+
+
+class ScrollablePageViewport(tk.Frame):
+    """Host a page at its natural size and expose scrollbars only when needed."""
+
+    def __init__(self, parent: tk.Widget) -> None:
+        super().__init__(parent, bg=COLORS["background"])
+        self.grid_rowconfigure(0, weight=1)
+        self.grid_columnconfigure(0, weight=1)
+        self.canvas = tk.Canvas(self, bg=COLORS["background"], highlightthickness=0)
+        self.v_scroll = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.h_scroll = ttk.Scrollbar(self, orient="horizontal", command=self.canvas.xview)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.v_scroll.grid(row=0, column=1, sticky="ns")
+        self.h_scroll.grid(row=1, column=0, sticky="ew")
+        self.canvas.configure(yscrollcommand=self.v_scroll.set, xscrollcommand=self.h_scroll.set)
+        self.body = tk.Frame(self.canvas, bg=COLORS["background"])
+        self._window = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
+        self._refresh_job: str | None = None
+        self._last_state: tuple[int, int, int, int] | None = None
+        self._laying_out = False
+        self.canvas.bind("<Configure>", self._schedule_layout, add="+")
+        self.body.bind("<Configure>", self._schedule_layout, add="+")
+
+    def _schedule_layout(self, _event=None) -> None:
+        if self._refresh_job is not None or self._laying_out:
+            return
+        try:
+            self._refresh_job = self.after_idle(self._refresh_layout)
+        except tk.TclError:
+            self._refresh_job = None
+
+    def on_show(self) -> None:
+        self.canvas.xview_moveto(0.0)
+        self.canvas.yview_moveto(0.0)
+        self.invalidate_layout()
+
+    def invalidate_layout(self) -> None:
+        self._last_state = None
+        self._schedule_layout()
+
+    def _refresh_layout(self) -> None:
+        self._refresh_job = None
+        if self._laying_out:
+            return
+        self._laying_out = True
+        try:
+            available_w = max(1, self.winfo_width())
+            available_h = max(1, self.winfo_height())
+            required_w = max(1, self.body.winfo_reqwidth())
+            required_h = max(1, self.body.winfo_reqheight())
+            state = (available_w, available_h, required_w, required_h)
+            if state == self._last_state:
+                return
+            self._last_state = state
+            bar_w = max(12, self.v_scroll.winfo_reqwidth())
+            bar_h = max(12, self.h_scroll.winfo_reqheight())
+            need_v = required_h > available_h + 1
+            need_h = required_w > available_w - (bar_w if need_v else 0) + 1
+            if need_h and required_h > available_h - bar_h + 1:
+                need_v = True
+            if need_v:
+                self.v_scroll.grid()
+            else:
+                self.v_scroll.grid_remove()
+            if need_h:
+                self.h_scroll.grid()
+            else:
+                self.h_scroll.grid_remove()
+            target_w = max(required_w, available_w - (bar_w if need_v else 0))
+            target_h = max(required_h, available_h - (bar_h if need_h else 0))
+            self.canvas.itemconfigure(self._window, width=target_w, height=target_h)
+            self.canvas.configure(scrollregion=(0, 0, target_w, target_h))
+        finally:
+            self._laying_out = False
+
+    def scroll_wheel(self, event) -> str:
+        if not self.v_scroll.winfo_ismapped():
+            return ""
+        steps = -1 if event.delta > 0 else 1
+        self.canvas.yview_scroll(steps * 3, "units")
+        return "break"
+
+    def destroy(self) -> None:
+        if self._refresh_job is not None:
+            try:
+                self.after_cancel(self._refresh_job)
+            except tk.TclError:
+                pass
+            self._refresh_job = None
+        super().destroy()
 
 
 class DesktopApp(tk.Tk):
@@ -48,6 +180,8 @@ class DesktopApp(tk.Tk):
         self.geometry("1240x800")
         self.minsize(1100, 700)
         configure_styles(self)
+        self.current_page_id = "home"
+        self.bind_all("<MouseWheel>", self._route_mousewheel, add="+")
         self._build_shell()
         self.show_page("home")
 
@@ -96,29 +230,48 @@ class DesktopApp(tk.Tk):
         tk.Label(footer, text=f"v{VERSION} · 本地运行", bg=COLORS["sidebar"], fg=COLORS["muted"], font=("Microsoft YaHei UI", 9)).pack(anchor="w")
         self.content = tk.Frame(self, bg=COLORS["background"])
         self.content.pack(side="left", fill="both", expand=True)
-        self.pages: dict[str, tk.Frame] = {
-            "home": HomePage(self.content, self),
-            "tasks": TaskPage(self.content, self),
-            "formations": FormationPage(self.content, self),
-            "devices": DevicePage(self.content, self),
-            "stamina": StaminaPage(self.content, self),
-            "library": LibraryPage(self.content, self),
-            "runtime": RuntimePage(self.content, self),
-            "usage": UsagePage(self.content, self),
-            "storage": StoragePage(self.content, self),
-            "logs": LogPage(self.content, self),
-            "settings": SettingsPage(self.content, self),
-        }
+        factories = [
+            ("home", HomePage),
+            ("tasks", TaskPage),
+            ("formations", FormationPage),
+            ("devices", DevicePage),
+            ("stamina", StaminaPage),
+            ("library", LibraryPage),
+            ("runtime", RuntimePage),
+            ("usage", UsagePage),
+            ("storage", StoragePage),
+            ("logs", LogPage),
+            ("settings", SettingsPage),
+        ]
+        self.pages: dict[str, tk.Frame] = {}
+        self.page_viewports: dict[str, ScrollablePageViewport] = {}
+        for key, page_type in factories:
+            viewport = ScrollablePageViewport(self.content)
+            page = page_type(viewport.body, self)
+            page.pack(fill="both", expand=True)
+            self.page_viewports[key] = viewport
+            self.pages[key] = page
 
     def show_page(self, key: str) -> None:
         for name, button in self.nav_buttons.items():
             button.configure(bg=COLORS["sidebar_active"] if name == key else COLORS["sidebar"], fg="white" if name == key else COLORS["text"])
-        for page in self.pages.values():
-            page.pack_forget()
+        for viewport in self.page_viewports.values():
+            viewport.pack_forget()
+        viewport = self.page_viewports[key]
+        viewport.pack(fill="both", expand=True, padx=30, pady=24)
+        self.current_page_id = key
+        viewport.on_show()
         page = self.pages[key]
-        page.pack(fill="both", expand=True, padx=30, pady=24)
         if hasattr(page, "refresh"):
             page.refresh()
+
+    def _route_mousewheel(self, event):
+        viewport = self.page_viewports.get(self.current_page_id)
+        if viewport is None or not str(event.widget).startswith(str(viewport)):
+            return None
+        if event.widget.winfo_class() in {"Treeview", "TEntry", "TCombobox", "TSpinbox", "Text", "Listbox"}:
+            return None
+        return viewport.scroll_wheel(event)
 
 
 class BasePage(tk.Frame):
@@ -173,6 +326,224 @@ class HomePage(BasePage):
         self.status_text.delete("1.0", "end")
         self.status_text.insert("1.0", "\n".join(lines))
         self.status_text.configure(state="disabled")
+
+
+@dataclass(slots=True)
+class DropdownOption:
+    value: str
+    title: str
+    subtitle: str = ""
+    image_path: Path | None = None
+
+
+class SelectionDropdown(tk.Frame):
+    """Button-style dropdown with a searchable, image-capable popup list."""
+
+    def __init__(
+        self,
+        parent,
+        label: str,
+        *,
+        cache_dir: str | Path | None = None,
+        show_images: bool = False,
+        on_change=None,
+        empty_text: str = "点击选择",
+    ) -> None:
+        super().__init__(parent, bg=COLORS["surface"])
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        self.show_images = bool(show_images)
+        self.on_change = on_change
+        self.empty_text = empty_text
+        self.options: list[DropdownOption] = []
+        self.value = ""
+        self._popup: tk.Toplevel | None = None
+        self._popup_tree: ttk.Treeview | None = None
+        self._popup_loader: TreeThumbnailLoader | None = None
+        self._popup_filtered: list[DropdownOption] = []
+        self._popup_search_var: tk.StringVar | None = None
+        ttk.Label(self, text=label, style="Card.TLabel").pack(anchor="w", pady=(0, 4))
+        self.button = tk.Button(
+            self,
+            text=empty_text,
+            anchor="w",
+            relief="flat",
+            borderwidth=0,
+            padx=10,
+            pady=8,
+            bg="#F4EAE0",
+            fg=COLORS["text"],
+            activebackground=COLORS["surface_alt"],
+            activeforeground=COLORS["text"],
+            font=("Microsoft YaHei UI", 9),
+            cursor="hand2",
+            command=self.open_popup,
+        )
+        self.button.pack(fill="x")
+        self.button.bind("<Destroy>", self._on_destroy, add="+")
+
+    def set_options(self, options: list[DropdownOption], selected_value: str | None = None) -> None:
+        self.options = list(options)
+        self.set_value(selected_value if selected_value is not None else self.value, notify=False)
+
+    def set_value(self, value: str, *, notify: bool = False) -> None:
+        self.value = str(value or "")
+        option = next((item for item in self.options if item.value == self.value), None)
+        if option is not None:
+            text = f"{option.title} · {option.subtitle}" if option.subtitle else option.title
+        elif self.value:
+            text = f"当前值：{self.value}"
+        else:
+            text = self.empty_text
+        self.button.configure(text=text if len(text) <= 64 else text[:63] + "…")
+        if notify and self.on_change is not None:
+            self.on_change(self.value)
+
+    def open_popup(self) -> None:
+        if self._popup is not None and self._popup.winfo_exists():
+            self.close_popup()
+            return
+        popup = tk.Toplevel(self)
+        popup.overrideredirect(True)
+        popup.configure(bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        popup.transient(self.winfo_toplevel())
+        width = 540 if self.show_images else 460
+        height = 420 if self.show_images else 340
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        x = min(self.button.winfo_rootx(), max(0, screen_w - width - 12))
+        y = min(self.button.winfo_rooty() + self.button.winfo_height() + 2, max(0, screen_h - height - 12))
+        popup.geometry(f"{width}x{height}+{x}+{y}")
+
+        header = tk.Frame(popup, bg=COLORS["surface"])
+        header.pack(fill="x", padx=8, pady=7)
+        ttk.Label(header, text="搜索", style="Card.TLabel").pack(side="left", padx=(0, 6))
+        self._popup_search_var = tk.StringVar()
+        search_entry = ttk.Entry(header, textvariable=self._popup_search_var)
+        search_entry.pack(side="left", fill="x", expand=True)
+        search_entry.bind("<KeyRelease>", lambda _event: self._populate_popup())
+        search_entry.bind("<Escape>", lambda _event: self.close_popup())
+
+        body = tk.Frame(popup, bg=COLORS["surface"])
+        body.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        if self.show_images:
+            columns = ("name", "skin")
+            tree = ttk.Treeview(
+                body,
+                columns=columns,
+                show=("tree", "headings"),
+                style="Selection.Treeview",
+                selectmode="browse",
+            )
+            tree.heading("#0", text="头像")
+            tree.heading("name", text="马娘")
+            tree.heading("skin", text="皮肤")
+            tree.column("#0", width=56, minwidth=56, stretch=False, anchor="center")
+            tree.column("name", width=210)
+            tree.column("skin", width=240)
+        else:
+            columns = ("name", "detail")
+            tree = ttk.Treeview(body, columns=columns, show="headings", selectmode="browse")
+            tree.heading("name", text="育成剧本")
+            tree.heading("detail", text="简称")
+            tree.column("name", width=290)
+            tree.column("detail", width=130)
+        scrollbar = ttk.Scrollbar(body, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
+        tree.bind("<<TreeviewSelect>>", self._select_popup_item)
+        tree.bind("<Escape>", lambda _event: self.close_popup())
+        popup.bind("<Escape>", lambda _event: self.close_popup())
+        popup.bind("<FocusOut>", lambda _event: self.after(100, self._check_popup_focus))
+
+        self._popup = popup
+        self._popup_tree = tree
+        if self.show_images and self.cache_dir is not None:
+            self._popup_loader = TreeThumbnailLoader(
+                tree,
+                self.cache_dir,
+                size=(42, 48),
+                cache_subdir="character_avatars",
+            )
+        self._populate_popup()
+        popup.update_idletasks()
+        popup.lift()
+        popup.focus_force()
+        search_entry.focus_set()
+
+    def _populate_popup(self) -> None:
+        tree = self._popup_tree
+        if tree is None or not tree.winfo_exists():
+            return
+        query = "".join(self._popup_search_var.get().casefold().split()) if self._popup_search_var is not None else ""
+        filtered = [
+            option
+            for option in self.options
+            if not query or query in "".join([option.title, option.subtitle, option.value]).casefold().replace(" ", "")
+        ]
+        self._popup_filtered = filtered
+        tree.delete(*tree.get_children())
+        if not filtered:
+            tree.insert("", "end", iid="empty", values=("没有可选项", "请先扫描对应资料库"))
+            if self._popup_loader is not None:
+                self._popup_loader.set_items([])
+            return
+        for index, option in enumerate(filtered):
+            tree.insert("", "end", iid=str(index), values=(option.title, option.subtitle))
+        if self._popup_loader is not None:
+            self._popup_loader.set_items(
+                [
+                    CardViewItem(
+                        key=option.value,
+                        title=option.title,
+                        subtitle=option.subtitle,
+                        image_path=option.image_path,
+                    )
+                    for option in filtered
+                ]
+            )
+
+    def _select_popup_item(self, _event=None) -> None:
+        tree = self._popup_tree
+        if tree is None:
+            return
+        selection = tree.selection()
+        if not selection or selection[0] == "empty":
+            return
+        try:
+            option = self._popup_filtered[int(selection[0])]
+        except (IndexError, ValueError):
+            return
+        self.set_value(option.value, notify=True)
+        self.close_popup()
+
+    def _check_popup_focus(self) -> None:
+        popup = self._popup
+        if popup is None or not popup.winfo_exists():
+            return
+        focus = popup.focus_get()
+        if focus is None or not str(focus).startswith(str(popup)):
+            self.close_popup()
+
+    def close_popup(self) -> None:
+        loader = self._popup_loader
+        self._popup_loader = None
+        if loader is not None:
+            loader.destroy()
+        popup = self._popup
+        self._popup = None
+        self._popup_tree = None
+        self._popup_filtered = []
+        self._popup_search_var = None
+        if popup is not None:
+            try:
+                popup.destroy()
+            except tk.TclError:
+                pass
+
+    def _on_destroy(self, event) -> None:
+        if event.widget is self.button:
+            self.close_popup()
 
 
 class TaskPage(BasePage):
@@ -230,6 +601,30 @@ class TaskPage(BasePage):
         combo.pack(fill="x")
         return combo
 
+    def _dropdown(
+        self,
+        row: int,
+        column: int,
+        label: str,
+        name: str,
+        *,
+        show_images: bool = False,
+        empty_text: str = "点击选择",
+    ) -> SelectionDropdown:
+        frame = tk.Frame(self.form, bg=COLORS["surface"])
+        frame.grid(row=row, column=column, sticky="ew", padx=18, pady=7)
+        self._var(name)
+        dropdown = SelectionDropdown(
+            frame,
+            label,
+            cache_dir=self.service.paths.cache_dir,
+            show_images=show_images,
+            on_change=lambda value, key=name: self.vars[key].set(value),
+            empty_text=empty_text,
+        )
+        dropdown.pack(fill="x")
+        return dropdown
+
     def _build_form(self) -> None:
         self.form.grid_columnconfigure(0, weight=1)
         self.form.grid_columnconfigure(1, weight=1)
@@ -240,8 +635,21 @@ class TaskPage(BasePage):
         self.backend_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_task_devices())
         self.device_combo = self._combo(row, 1, "设备", "device")
         row += 1
-        self._entry(row, 0, "育成马娘 ID", "character_id")
-        self._entry(row, 1, "育成剧本 ID", "scenario_id")
+        self.character_dropdown = self._dropdown(
+            row,
+            0,
+            "选择育成马娘",
+            "character_id",
+            show_images=True,
+            empty_text="点击选择育成马娘",
+        )
+        self.scenario_dropdown = self._dropdown(
+            row,
+            1,
+            "选择育成剧本",
+            "scenario_id",
+            empty_text="点击选择育成剧本",
+        )
         row += 1
         self._entry(row, 0, "支援卡编成 ID", "support_loadout_id")
         self._entry(row, 1, "种马继承编成 ID", "inheritance_loadout_id")
@@ -269,6 +677,8 @@ class TaskPage(BasePage):
         self.preflight_label.pack(side="left", padx=8)
 
     def refresh(self) -> None:
+        self._refresh_scenario_dropdown()
+        self._refresh_character_dropdown()
         backends = self.service.list_backends()
         self.backend_lookup = {item["backend_id"]: item for item in backends}
         self.backend_map = {
@@ -282,6 +692,61 @@ class TaskPage(BasePage):
             self.vars["backend"].set(match)
         self._reload_tasks(select_id=self.current_task.task_id if self.current_task else None)
         self._refresh_task_devices()
+
+    def _refresh_scenario_dropdown(self) -> None:
+        options = [
+            DropdownOption(value=value, title=title, subtitle=subtitle)
+            for value, title, subtitle in TASK_SCENARIOS
+        ]
+        self.scenario_dropdown.set_options(options, self.vars["scenario_id"].get())
+
+    @staticmethod
+    def _split_character_label(display_name: str, variant: str) -> tuple[str, str]:
+        display = str(display_name or "").strip()
+        skin = str(variant or "").strip()
+        if skin:
+            return display or "未知马娘", skin
+        if display.startswith("[") and "]" in display:
+            end = display.find("]")
+            title = display[: end + 1].strip()
+            name = display[end + 1 :].strip() or display
+            return name, title
+        return display or "未知马娘", "未记录皮肤名"
+
+    def _refresh_character_dropdown(self) -> None:
+        account_id = None
+        current = self.service.current_account()
+        if current is not None:
+            account_id = current.get("account_id")
+        if not account_id:
+            accounts = self.service.accounts.list()
+            if len(accounts) == 1:
+                account_id = accounts[0].get("account_id")
+        options: list[DropdownOption] = []
+        if account_id:
+            for card in self.service.account_library.list_characters(account_id):
+                catalog_item = self.service.match_character_card_catalog(
+                    card.display_name,
+                    card.variant,
+                    card.item_id,
+                )
+                if catalog_item is not None:
+                    name = str(catalog_item.get("character_name") or card.display_name)
+                    skin = str(catalog_item.get("title") or card.variant or "未记录皮肤名")
+                    image_path = self.service.character_card_local_image(catalog_item)
+                else:
+                    name, skin = self._split_character_label(card.display_name, card.variant)
+                    image_path = None
+                options.append(
+                    DropdownOption(
+                        value=card.item_id,
+                        title=name,
+                        subtitle=skin,
+                        image_path=image_path,
+                    )
+                )
+        options.sort(key=lambda item: (item.title, item.subtitle))
+        self.character_dropdown.set_options(options, self.vars["character_id"].get())
 
     def _reload_tasks(self, select_id: str | None = None) -> None:
         self.tasks = self.service.tasks.list()
@@ -321,6 +786,8 @@ class TaskPage(BasePage):
         }
         for key, value in mapping.items():
             self.vars[key].set(value)
+        self.character_dropdown.set_value(task.character_id)
+        self.scenario_dropdown.set_value(task.scenario_id)
         self.vars["game_inheritance"].set(task.game_inheritance_preset_ready)
         self.vars["game_auto"].set(task.game_auto_setting_ready)
         self.vars["stop_on_target"].set(task.stop_on_target)
@@ -331,6 +798,8 @@ class TaskPage(BasePage):
         defaults = {"character_id": "", "scenario_id": "", "support_loadout_id": "", "inheritance_loadout_id": "", "max_alarm_per_run": "5", "max_rounds": "1"}
         for key, value in defaults.items():
             self.vars[key].set(value)
+        self.character_dropdown.set_value("")
+        self.scenario_dropdown.set_value("")
         self.vars["game_inheritance"].set(False)
         self.vars["game_auto"].set(False)
         self.vars["stop_on_target"].set(True)
@@ -466,16 +935,27 @@ class FormationPage(BasePage):
         self.account_map: dict[str, str] = {}
         self.trees: dict[str, ttk.Treeview] = {}
         self.rows: dict[str, list] = {}
+        self.support_view_mode = "grid"
+        self.support_library_mode = "own"
+        self.support_rarity_filter = "全部"
+        self._support_owned_view_items: list[CardViewItem] = []
+        self._support_catalog_items: list[CardViewItem] = []
+        self._support_catalog_version = ""
+        self._support_formation_map: dict[str, str] = {}
+        self._support_formation_by_id: dict[str, Any] = {}
+        self._loaded_support_preset_id: str | None = None
+        self._last_support_account_id: str | None = None
+        self._support_filter_job: str | None = None
+        self._suppress_support_list_pick = False
         self.header("编成方案", "账号库存扫描、支援卡编成、种马继承与比赛日程均在编成方案中维护。")
         bar = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
         bar.pack(fill="x", pady=(0, 12))
         ttk.Label(bar, text="账号", style="Card.TLabel").pack(side="left", padx=(14, 8), pady=10)
-        self.account_combo = ttk.Combobox(bar, state="readonly", width=30)
+        self.account_combo = ttk.Combobox(bar, state="readonly", width=22)
         self.account_combo.pack(side="left", padx=(0, 8))
         self.account_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_data())
         ttk.Button(bar, text="导入账号资料包", style="Accent.TButton", command=self._import_account_package).pack(side="left", padx=8)
         ttk.Button(bar, text="登记／切换账号", command=lambda: self.app.show_page("runtime")).pack(side="left", padx=4)
-        ttk.Label(bar, text="资料包可同时更新马娘卡、支援卡、殿堂马娘、比赛与日程", style="CardMuted.TLabel").pack(side="left", padx=8)
         self.scan_status_label = ttk.Label(bar, text="", style="CardMuted.TLabel")
         self.scan_status_label.pack(side="right", padx=10)
         self.notebook = ttk.Notebook(self)
@@ -495,6 +975,25 @@ class FormationPage(BasePage):
         self._build_characters_tab()
         self._build_races_tab()
         self._build_presets_tab()
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_formation_tab_changed)
+        self.after_idle(self._sync_formation_notebook_height)
+
+    def _on_formation_tab_changed(self, _event=None) -> None:
+        self.after_idle(self._sync_formation_notebook_height)
+
+    def _sync_formation_notebook_height(self) -> None:
+        selected = self.notebook.select()
+        if not selected:
+            return
+        try:
+            tab = self.nametowidget(selected)
+            height = max(420, int(tab.winfo_reqheight()))
+            self.notebook.configure(height=height)
+        except (KeyError, tk.TclError):
+            return
+        viewport = getattr(self.app, "page_viewports", {}).get("formations")
+        if viewport is not None:
+            viewport.invalidate_layout()
 
     @staticmethod
     def _toolbar(parent) -> tk.Frame:
@@ -513,34 +1012,357 @@ class FormationPage(BasePage):
 
     def _build_support_tab(self) -> None:
         toolbar = self._toolbar(self.tab_support)
-        ttk.Button(toolbar, text="新增自身支援卡", command=self._add_support_card).pack(side="left", padx=(10, 4), pady=10)
-        ttk.Button(toolbar, text="扫描我的支援卡", command=lambda: self._scan("support_cards")).pack(side="left", padx=4)
-        ttk.Button(toolbar, text="删除选中库存", style="Danger.TButton", command=self._delete_support_card).pack(side="left", padx=4)
-        ttk.Label(toolbar, text="可多选五行后填入自身支援位", style="CardMuted.TLabel").pack(side="left", padx=10)
-        self.trees["support_cards"] = self._tree(
+        row_one = tk.Frame(toolbar, bg=COLORS["surface"])
+        row_one.pack(fill="x", padx=8, pady=5)
+        ttk.Button(row_one, text="新增自身卡", width=8, style="Compact.TButton", command=self._add_support_card).pack(side="left", padx=(0, 2))
+        ttk.Button(row_one, text="扫描支援卡", width=8, style="Compact.TButton", command=lambda: self._scan("support_cards")).pack(side="left", padx=2)
+        ttk.Button(row_one, text="删除库存", width=7, style="Compact.Danger.TButton", command=self._delete_support_card).pack(side="left", padx=2)
+        self.support_preset_name = tk.StringVar(value="我的支援卡编成")
+        ttk.Entry(row_one, textvariable=self.support_preset_name, width=12).pack(side="left", padx=(6, 2))
+        ttk.Button(row_one, text="保存方案", width=7, style="Compact.Accent.TButton", command=self._save_support_formation).pack(side="left", padx=2)
+        ttk.Button(row_one, text="清空", width=4, style="Compact.TButton", command=self._clear_support_deck).pack(side="left", padx=2)
+        self.support_formation_combo = ttk.Combobox(row_one, state="readonly", width=15)
+        self.support_formation_combo.pack(side="left", padx=(6, 2))
+        ttk.Button(row_one, text="载入", width=4, style="Compact.TButton", command=self._load_selected_support_formation).pack(side="left", padx=2)
+        ttk.Button(row_one, text="删除方案", width=7, style="Compact.Danger.TButton", command=self._delete_support_formation).pack(side="left", padx=2)
+        self.support_saved_status = ttk.Label(toolbar, text="", style="CardMuted.TLabel")
+
+        self.support_deck = SupportDeckPanel(
             self.tab_support,
+            self.service.paths.cache_dir,
+            on_slot_clicked=self._on_support_slot_clicked,
+        )
+        self.support_deck.pack(fill="x", pady=(6, 0))
+
+        picker = tk.Frame(
+            self.tab_support,
+            bg=COLORS["surface"],
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        )
+        picker.pack(fill="both", expand=True, pady=(5, 0))
+
+        tabs = tk.Frame(picker, bg=COLORS["surface"])
+        tabs.pack(fill="x", padx=8, pady=(6, 2))
+        tabs.grid_columnconfigure(0, weight=1)
+        tabs.grid_columnconfigure(1, weight=1)
+        self.support_library_buttons: dict[str, tk.Button] = {}
+        for column, (key, label) in enumerate((("own", "自己的库"), ("friend", "好友借卡位"))):
+            button = tk.Button(
+                tabs,
+                text=label,
+                command=lambda value=key: self._set_support_library_mode(value),
+                relief="flat",
+                borderwidth=0,
+                padx=12,
+                pady=4,
+                font=("Microsoft YaHei UI", 9, "bold"),
+                cursor="hand2",
+            )
+            button.grid(row=0, column=column, sticky="ew", padx=2)
+            self.support_library_buttons[key] = button
+
+        filter_row = tk.Frame(picker, bg=COLORS["surface"])
+        filter_row.pack(fill="x", padx=8, pady=(0, 3))
+        ttk.Label(filter_row, text="稀有度", style="Card.TLabel").pack(side="left", padx=(2, 4))
+        self.support_rarity_buttons: dict[str, tk.Button] = {}
+        for rarity in ("全部", "SSR", "SR", "R"):
+            button = tk.Button(
+                filter_row,
+                text=rarity,
+                command=lambda value=rarity: self._set_support_rarity_filter(value),
+                relief="flat",
+                borderwidth=0,
+                padx=8,
+                pady=3,
+                font=("Microsoft YaHei UI", 8, "bold"),
+                cursor="hand2",
+            )
+            button.pack(side="left", padx=2)
+            self.support_rarity_buttons[rarity] = button
+        ttk.Label(filter_row, text="搜索", style="Card.TLabel").pack(side="left", padx=(10, 4))
+        self.support_search_var = tk.StringVar()
+        self.support_search_var.trace_add("write", self._schedule_support_picker_filter)
+        ttk.Entry(filter_row, textvariable=self.support_search_var, width=18).pack(side="left")
+        self.support_view_buttons: dict[str, tk.Button] = {}
+        for key, label in (("list", "▤ 列表"), ("grid", "▦ 网格")):
+            button = tk.Button(
+                filter_row,
+                text=label,
+                command=lambda value=key: self._set_support_view(value),
+                relief="flat",
+                borderwidth=0,
+                padx=8,
+                pady=3,
+                font=("Microsoft YaHei UI", 8),
+                cursor="hand2",
+            )
+            button.pack(side="right", padx=2)
+            self.support_view_buttons[key] = button
+        self.support_picker_hint = ttk.Label(filter_row, text="", style="CardMuted.TLabel")
+        self.support_picker_hint.pack(side="right", padx=(4, 4))
+
+        self.support_view_container = tk.Frame(picker, bg=COLORS["background"])
+        self.support_view_container.pack(fill="both", expand=True, padx=8, pady=(0, 4))
+        self.trees["support_cards"] = self._tree(
+            self.support_view_container,
             [("id", "卡 ID", 150), ("name", "卡名", 220), ("rarity", "稀有度", 80), ("type", "类型", 90), ("level", "等级", 70), ("lb", "突破", 70)],
-            selectmode="extended",
+            selectmode="browse",
             height=10,
         )
-        form = tk.Frame(self.tab_support, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
-        form.pack(fill="x")
-        self.support_preset_name = tk.StringVar(value="我的支援卡编成")
-        self.support_own_ids = tk.StringVar()
-        self.support_friend_id = tk.StringVar()
-        fields = [("方案名称", self.support_preset_name, 22), ("自身五张卡 ID（逗号分隔）", self.support_own_ids, 52), ("好友位卡 ID", self.support_friend_id, 22)]
-        for label, variable, width in fields:
-            ttk.Label(form, text=label, style="Card.TLabel").pack(side="left", padx=(10, 4), pady=10)
-            ttk.Entry(form, textvariable=variable, width=width).pack(side="left")
-        ttk.Button(form, text="填入选中五卡", command=self._fill_support_ids).pack(side="left", padx=6)
-        ttk.Button(form, text="保存支援卡方案", style="Accent.TButton", command=self._save_support_formation).pack(side="left", padx=6)
-        ttk.Label(self.tab_support, text="已保存支援卡编成", style="Muted.TLabel").pack(anchor="w", pady=(8, 2))
-        self.trees["support_formations"] = self._tree(
-            self.tab_support,
-            [("id", "方案 ID", 180), ("name", "名称", 220), ("own", "自身卡", 300), ("friend", "好友位", 170)],
-            height=7,
+        support_tree = self.trees["support_cards"]
+        support_tree.configure(show=("tree", "headings"), style="SupportCard.Treeview")
+        support_tree.heading("#0", text="卡面")
+        support_tree.column("#0", width=54, minwidth=54, stretch=False, anchor="center")
+        support_tree.bind("<<TreeviewSelect>>", self._on_support_list_select)
+        self.support_list_images = TreeThumbnailLoader(support_tree, self.service.paths.cache_dir)
+        self.support_grid = CardGridView(
+            self.support_view_container,
+            self.service.paths.cache_dir,
+            page_size=16,
+            columns=8,
+            on_item_activate=self._activate_support_picker_item,
+            selection_mode="single",
+            card_width=86,
+            card_height=96,
+            image_size=(42, 54),
+            cache_subdir="support_cards_picker",
+            title_font_size=7,
+            subtitle_font_size=6,
+            title_lines=1,
+            show_search=False,
+            search_var=self.support_search_var,
+            viewport_height=220,
         )
-        ttk.Button(self.tab_support, text="删除选中支援卡方案", style="Danger.TButton", command=self._delete_support_formation).pack(anchor="w")
+        self.support_grid.set_loading_enabled(False)
+        self._update_support_library_buttons()
+        self._update_support_rarity_buttons()
+        self._set_support_view("grid")
+
+    def _set_support_view(self, mode: str) -> None:
+        self.support_view_mode = "grid" if mode == "grid" else "list"
+        tree = self.trees["support_cards"]
+        if self.support_view_mode == "grid":
+            tree.pack_forget()
+            self.support_list_images.set_enabled(False)
+            self.support_grid.pack(fill="both", expand=True, pady=(4, 4))
+            self.support_grid.set_loading_enabled(True)
+        else:
+            self.support_grid.set_loading_enabled(False)
+            self.support_grid.pack_forget()
+            tree.pack(fill="both", expand=True, pady=(4, 4))
+            self.support_list_images.set_enabled(True)
+        self._update_support_view_buttons()
+
+    def _update_support_library_buttons(self) -> None:
+        for key, button in self.support_library_buttons.items():
+            active = key == self.support_library_mode
+            button.configure(
+                bg=COLORS["accent"] if active else COLORS["surface_alt"],
+                fg="white" if active else COLORS["text"],
+                activebackground=COLORS["accent_dark"] if active else COLORS["sidebar_hover"],
+                activeforeground="white" if active else COLORS["text"],
+            )
+
+    def _update_support_rarity_buttons(self) -> None:
+        for key, button in self.support_rarity_buttons.items():
+            active = key == self.support_rarity_filter
+            button.configure(
+                bg=COLORS["accent"] if active else COLORS["surface_alt"],
+                fg="white" if active else COLORS["text"],
+                activebackground=COLORS["accent_dark"] if active else COLORS["sidebar_hover"],
+                activeforeground="white" if active else COLORS["text"],
+            )
+
+    def _update_support_view_buttons(self) -> None:
+        for key, button in self.support_view_buttons.items():
+            active = key == self.support_view_mode
+            button.configure(
+                bg=COLORS["accent"] if active else COLORS["surface_alt"],
+                fg="white" if active else COLORS["text"],
+                activebackground=COLORS["accent_dark"] if active else COLORS["sidebar_hover"],
+                activeforeground="white" if active else COLORS["text"],
+            )
+
+    def _set_support_library_mode(self, mode: str) -> None:
+        self.support_library_mode = "friend" if mode == "friend" else "own"
+        if self.support_library_mode == "friend":
+            self.support_deck.set_active_slot(5)
+        elif self.support_deck.active_slot == 5:
+            next_slot = self.support_deck.first_empty_own_slot()
+            self.support_deck.set_active_slot(next_slot if next_slot is not None else 0)
+        self._update_support_library_buttons()
+        self._apply_support_picker_filter()
+
+    def _on_support_slot_clicked(self, index: int) -> None:
+        self.support_library_mode = "friend" if index == 5 else "own"
+        self._update_support_library_buttons()
+        self._apply_support_picker_filter()
+
+    def _set_support_rarity_filter(self, rarity: str) -> None:
+        value = str(rarity or "全部")
+        self.support_rarity_filter = value if value in {"全部", "SSR", "SR", "R"} else "全部"
+        self._update_support_rarity_buttons()
+        self._apply_support_picker_filter()
+
+    def _schedule_support_picker_filter(self, *_args) -> None:
+        if not hasattr(self, "support_grid"):
+            return
+        if self._support_filter_job is not None:
+            try:
+                self.after_cancel(self._support_filter_job)
+            except tk.TclError:
+                pass
+        self._support_filter_job = self.after(180, self._run_support_picker_filter)
+
+    def _run_support_picker_filter(self) -> None:
+        self._support_filter_job = None
+        self._apply_support_picker_filter()
+
+    def _apply_support_picker_filter(self) -> None:
+        if self._support_filter_job is not None:
+            try:
+                self.after_cancel(self._support_filter_job)
+            except tk.TclError:
+                pass
+            self._support_filter_job = None
+        source = (
+            self._support_catalog_items
+            if self.support_library_mode == "friend"
+            else self._support_owned_view_items
+        )
+        query = "".join(self.support_search_var.get().casefold().split())
+        filtered: list[CardViewItem] = []
+        for item in source:
+            rarity = str(item.badge or item.metadata.get("rarity", "")).upper()
+            if self.support_rarity_filter != "全部" and rarity != self.support_rarity_filter:
+                continue
+            if query:
+                haystack = "".join(
+                    [
+                        item.key,
+                        item.title,
+                        item.subtitle,
+                        rarity,
+                        str(item.metadata.get("command_label", "")),
+                        str(item.metadata.get("character_name", "")),
+                    ]
+                ).casefold().replace(" ", "")
+                if query not in haystack:
+                    continue
+            filtered.append(item)
+        self.support_grid.set_items(filtered)
+        self._populate_support_picker_list(filtered)
+        self._update_support_picker_hint(len(filtered))
+
+    def _populate_support_picker_list(self, items: list[CardViewItem]) -> None:
+        tree = self.trees.get("support_cards")
+        if tree is None:
+            return
+        self._suppress_support_list_pick = True
+        try:
+            tree.delete(*tree.get_children())
+            self.rows["support_cards"] = list(items)
+            for index, item in enumerate(items):
+                metadata = item.metadata
+                level = metadata.get("level")
+                limit_break = metadata.get("limit_break")
+                tree.insert(
+                    "",
+                    "end",
+                    iid=str(index),
+                    values=(
+                        item.key,
+                        item.title,
+                        item.badge,
+                        metadata.get("command_label", ""),
+                        "" if level in (None, "") else level,
+                        "" if limit_break in (None, "") else limit_break,
+                    ),
+                )
+        finally:
+            self._suppress_support_list_pick = False
+        self.support_list_images.set_items(items)
+
+    def _update_support_picker_hint(self, filtered_count: int | None = None) -> None:
+        if not hasattr(self, "support_picker_hint"):
+            return
+        slot_index = self.support_deck.active_slot
+        target = "好友位" if slot_index == 5 else f"自身{slot_index + 1}"
+        library = "好友库" if self.support_library_mode == "friend" else "自己的库"
+        filter_text = self.support_rarity_filter
+        suffix = f"（{filtered_count}）" if filtered_count is not None else ""
+        self.support_picker_hint.configure(text=f"目标：{target} · {library} · {filter_text}{suffix}")
+
+    def _on_support_list_select(self, _event=None) -> None:
+        if self._suppress_support_list_pick:
+            return
+        selection = self.trees["support_cards"].selection()
+        if not selection:
+            return
+        try:
+            item = self.rows["support_cards"][int(selection[0])]
+        except (KeyError, IndexError, ValueError):
+            return
+        self._activate_support_picker_item(item)
+
+    def _choice_from_support_view_item(self, item: CardViewItem, source: str) -> SupportCardChoice:
+        metadata = dict(item.metadata)
+        rarity = str(item.badge or metadata.get("rarity", "")).upper()
+        card_type = support_type_label(metadata.get("command_label") or metadata.get("command") or metadata.get("card_type"))
+        if source == "own" and isinstance(item.raw, OwnedSupportCard):
+            card = item.raw
+            return SupportCardChoice(
+                card_id=card.card_id,
+                display_name=item.title,
+                rarity=str(card.rarity or rarity).upper(),
+                card_type=support_type_label(card.card_type or card_type),
+                level=card.level,
+                limit_break=card.limit_break,
+                image_path=item.image_path,
+                source="own",
+                metadata=metadata,
+            )
+        return SupportCardChoice(
+            card_id=item.key,
+            display_name=item.title,
+            rarity=rarity,
+            card_type=card_type,
+            image_path=item.image_path,
+            source="catalog",
+            metadata=metadata,
+        )
+
+    def _activate_support_picker_item(self, item: CardViewItem) -> None:
+        target_index = 5 if self.support_library_mode == "friend" or self.support_deck.active_slot == 5 else self.support_deck.active_slot
+        source = "friend" if target_index == 5 else "own"
+        choice = self._choice_from_support_view_item(item, source)
+        for index, existing in enumerate(self.support_deck.slots):
+            if index == target_index or existing is None:
+                continue
+            if existing.card_id == choice.card_id or existing.display_name.casefold() == choice.display_name.casefold():
+                messagebox.showwarning("重复支援卡", "同一张支援卡不能在一个编成中重复选择。", parent=self)
+                return
+        self.support_deck.set_slot(target_index, choice)
+        if target_index == 5:
+            self.support_library_mode = "friend"
+        else:
+            self.support_library_mode = "own"
+            next_slot = self.support_deck.first_empty_own_slot()
+            if next_slot is not None:
+                self.support_deck.set_active_slot(next_slot)
+        self._update_support_library_buttons()
+        self._update_support_picker_hint()
+
+    def _clear_support_deck(self) -> None:
+        self.support_deck.clear_all()
+        self._loaded_support_preset_id = None
+        self.support_preset_name.set("我的支援卡编成")
+        self.support_saved_status.configure(text="编成已清空")
+        self.support_library_mode = "own"
+        self._update_support_library_buttons()
+        self._apply_support_picker_filter()
+        self.support_picker_hint.configure(text="编成已清空")
 
     def _build_inheritance_tab(self) -> None:
         toolbar = self._toolbar(self.tab_inheritance)
@@ -560,14 +1382,21 @@ class FormationPage(BasePage):
         self.inherit_parent_ids = tk.StringVar()
         self.inherit_set_index = tk.StringVar(value="1")
         self.inherit_slot_index = tk.StringVar(value="1")
-        for label, variable, width in [("方案名称", self.inherit_preset_name, 20), ("父辈条目 ID（逗号分隔）", self.inherit_parent_ids, 46), ("セット", self.inherit_set_index, 4), ("栏位", self.inherit_slot_index, 4)]:
-            ttk.Label(form, text=label, style="Card.TLabel").pack(side="left", padx=(10, 4), pady=10)
-            ttk.Entry(form, textvariable=variable, width=width).pack(side="left")
-        ttk.Button(form, text="填入选中两匹", command=self._fill_parent_ids).pack(side="left", padx=6)
-        ttk.Button(form, text="保存种马方案", style="Accent.TButton", command=self._save_inheritance_formation).pack(side="left", padx=6)
+        form_row_one = tk.Frame(form, bg=COLORS["surface"])
+        form_row_one.pack(fill="x")
+        for label, variable, width in [("方案名称", self.inherit_preset_name, 18), ("父辈条目 ID（逗号分隔）", self.inherit_parent_ids, 30)]:
+            ttk.Label(form_row_one, text=label, style="Card.TLabel").pack(side="left", padx=(10, 4), pady=(8, 3))
+            ttk.Entry(form_row_one, textvariable=variable, width=width).pack(side="left", pady=(8, 3))
+        form_row_two = tk.Frame(form, bg=COLORS["surface"])
+        form_row_two.pack(fill="x")
+        for label, variable, width in [("セット", self.inherit_set_index, 4), ("栏位", self.inherit_slot_index, 4)]:
+            ttk.Label(form_row_two, text=label, style="Card.TLabel").pack(side="left", padx=(10, 4), pady=(3, 8))
+            ttk.Entry(form_row_two, textvariable=variable, width=width).pack(side="left", pady=(3, 8))
+        ttk.Button(form_row_two, text="填入选中两匹", command=self._fill_parent_ids).pack(side="left", padx=6, pady=(3, 8))
+        ttk.Button(form_row_two, text="保存种马方案", style="Accent.TButton", command=self._save_inheritance_formation).pack(side="left", padx=6, pady=(3, 8))
         self.trees["inheritance_formations"] = self._tree(
             self.tab_inheritance,
-            [("id", "方案 ID", 180), ("name", "名称", 220), ("parents", "两匹父辈", 320), ("binding", "游戏栏位", 120)],
+            [("id", "方案 ID", 140), ("name", "名称", 180), ("parents", "两匹父辈", 280), ("binding", "游戏栏位", 100)],
             height=7,
         )
         ttk.Button(self.tab_inheritance, text="删除选中种马方案", style="Danger.TButton", command=self._delete_inheritance_formation).pack(anchor="w")
@@ -605,13 +1434,17 @@ class FormationPage(BasePage):
         self.schedule_name = tk.StringVar(value="三年比赛日程")
         self.schedule_slot = tk.StringVar(value="")
         self.schedule_entries = tk.StringVar()
-        ttk.Label(form, text="预设名称", style="Card.TLabel").pack(side="left", padx=(10, 4), pady=10)
-        ttk.Entry(form, textvariable=self.schedule_name, width=18).pack(side="left")
-        ttk.Label(form, text="マイロート 1-8", style="Card.TLabel").pack(side="left", padx=(8, 4), pady=10)
-        ttk.Entry(form, textvariable=self.schedule_slot, width=4).pack(side="left")
-        ttk.Label(form, text="条目：年,月,first/second,race_id；分号分隔", style="Card.TLabel").pack(side="left", padx=(8, 4), pady=10)
-        ttk.Entry(form, textvariable=self.schedule_entries, width=54).pack(side="left")
-        ttk.Button(form, text="保存日程", style="Accent.TButton", command=self._save_schedule).pack(side="left", padx=6)
+        form_row_one = tk.Frame(form, bg=COLORS["surface"])
+        form_row_one.pack(fill="x")
+        ttk.Label(form_row_one, text="预设名称", style="Card.TLabel").pack(side="left", padx=(10, 4), pady=(8, 3))
+        ttk.Entry(form_row_one, textvariable=self.schedule_name, width=20).pack(side="left", pady=(8, 3))
+        ttk.Label(form_row_one, text="マイロート 1-8", style="Card.TLabel").pack(side="left", padx=(8, 4), pady=(8, 3))
+        ttk.Entry(form_row_one, textvariable=self.schedule_slot, width=4).pack(side="left", pady=(8, 3))
+        form_row_two = tk.Frame(form, bg=COLORS["surface"])
+        form_row_two.pack(fill="x")
+        ttk.Label(form_row_two, text="条目：年,月,first/second,race_id；分号分隔", style="Card.TLabel").pack(side="left", padx=(10, 4), pady=(3, 8))
+        ttk.Entry(form_row_two, textvariable=self.schedule_entries, width=20).pack(side="left", fill="x", expand=True, pady=(3, 8))
+        ttk.Button(form_row_two, text="保存日程", style="Accent.TButton", command=self._save_schedule).pack(side="left", padx=6, pady=(3, 8))
         ttk.Button(self.tab_races, text="删除选中日程", style="Danger.TButton", command=self._delete_schedule).pack(anchor="w", pady=(5, 0))
 
     def _build_presets_tab(self) -> None:
@@ -639,10 +1472,9 @@ class FormationPage(BasePage):
         task_bar = tk.Frame(self.tab_presets, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
         task_bar.pack(fill="x")
         ttk.Label(task_bar, text="目标多轮任务", style="Card.TLabel").pack(side="left", padx=(12, 6), pady=10)
-        self.preset_task_combo = ttk.Combobox(task_bar, state="readonly", width=42)
+        self.preset_task_combo = ttk.Combobox(task_bar, state="readonly", width=32)
         self.preset_task_combo.pack(side="left")
         self.preset_task_combo.bind("<<ComboboxSelected>>", lambda _e: self._load_advanced_preset())
-        ttk.Label(task_bar, text="先保存基础任务，再在这里配置其比赛、技能与体力方案", style="CardMuted.TLabel").pack(side="left", padx=10)
         form = tk.Frame(self.tab_presets, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
         form.pack(fill="both", expand=True, pady=(10, 0))
         for column in range(4):
@@ -651,11 +1483,11 @@ class FormationPage(BasePage):
         def add_field(row: int, column: int, label: str, key: str, *, values: list[str] | None = None) -> None:
             ttk.Label(form, text=label, style="Card.TLabel").grid(row=row, column=column, sticky="w", padx=(16, 6), pady=7)
             if values is not None:
-                widget = ttk.Combobox(form, textvariable=self.preset_vars[key], values=values, width=30)
+                widget = ttk.Combobox(form, textvariable=self.preset_vars[key], values=values, width=23)
                 if key == "race_schedule_preset_id":
                     self.preset_schedule_combo = widget
             else:
-                widget = ttk.Entry(form, textvariable=self.preset_vars[key], width=32)
+                widget = ttk.Entry(form, textvariable=self.preset_vars[key], width=23)
             widget.grid(row=row, column=column + 1, sticky="ew", padx=(0, 14), pady=7)
 
         ttk.Label(form, text="比赛与技能预设", style="Section.TLabel").grid(row=0, column=0, columnspan=4, sticky="w", padx=16, pady=(18, 4))
@@ -768,17 +1600,112 @@ class FormationPage(BasePage):
         for index, item in enumerate(items):
             tree.insert("", "end", iid=str(index), values=values_factory(item))
 
+    def _support_card_view_items(self, cards: list) -> list[CardViewItem]:
+        view_items: list[CardViewItem] = []
+        for card in cards:
+            catalog_item = self.service.match_support_card_catalog(card.display_name)
+            metadata = dict(catalog_item.metadata) if catalog_item is not None else {}
+            title = catalog_item.canonical_name if catalog_item is not None else card.display_name
+            rarity = str(metadata.get("rarity") or card.rarity or "").upper()
+            card_type = support_type_label(metadata.get("command") or card.card_type)
+            subtitle = f"{rarity or '—'} · {card_type or '—'}"
+            metadata.update(
+                {
+                    "rarity": rarity,
+                    "command_label": card_type,
+                    "level": card.level,
+                    "limit_break": card.limit_break,
+                    "library_source": "own",
+                }
+            )
+            view_items.append(
+                CardViewItem(
+                    key=card.card_id,
+                    title=title,
+                    subtitle=subtitle,
+                    badge=rarity,
+                    image_path=self.service.catalog_local_image(metadata),
+                    raw=card,
+                    metadata=metadata,
+                )
+            )
+        return view_items
+
+    def _support_catalog_view_items(self) -> list[CardViewItem]:
+        version = self.service.catalog.active_version() or ""
+        if version == self._support_catalog_version and self._support_catalog_items:
+            return self._support_catalog_items
+        models = self.service.catalog.list_models("support_card")
+        models.sort(key=lambda item: str(item.metadata.get("published_at", "")), reverse=True)
+        view_items: list[CardViewItem] = []
+        for item in models:
+            metadata = dict(item.metadata)
+            rarity = str(metadata.get("rarity", "")).upper()
+            card_type = support_type_label(metadata.get("command", ""))
+            metadata.update({"rarity": rarity, "command_label": card_type, "library_source": "catalog"})
+            view_items.append(
+                CardViewItem(
+                    key=item.internal_id,
+                    title=item.canonical_name,
+                    subtitle=f"{rarity or '—'} · {card_type or '—'}",
+                    badge=rarity,
+                    image_path=self.service.catalog_local_image(metadata),
+                    raw=item,
+                    metadata=metadata,
+                )
+            )
+        self._support_catalog_items = view_items
+        self._support_catalog_version = version
+        return view_items
+
+    def _refresh_support_formations(self, account_id: str | None) -> None:
+        if not account_id:
+            self._support_formation_map = {}
+            self._support_formation_by_id = {}
+            self.support_formation_combo.configure(values=[])
+            self.support_formation_combo.set("")
+            return
+        presets = self.service.formations.list_support(account_id)
+        self._support_formation_by_id = {preset.preset_id: preset for preset in presets}
+        self._support_formation_map = {
+            f"{preset.name} · {preset.preset_id[-6:]}": preset.preset_id
+            for preset in presets
+        }
+        values = list(self._support_formation_map)
+        current = self.support_formation_combo.get()
+        self.support_formation_combo.configure(values=values)
+        if current in self._support_formation_map:
+            self.support_formation_combo.set(current)
+        else:
+            self.support_formation_combo.set(values[0] if values else "")
+        if self._loaded_support_preset_id and self._loaded_support_preset_id not in self._support_formation_by_id:
+            self._loaded_support_preset_id = None
+
     def _refresh_data(self) -> None:
         account_id = self._account_id()
+        if account_id != self._last_support_account_id:
+            self.support_deck.clear_all()
+            self._loaded_support_preset_id = None
+            self.support_preset_name.set("我的支援卡编成")
+            self.support_saved_status.configure(text="")
+            self._last_support_account_id = account_id
         if not account_id:
-            for key in ("support_cards", "support_formations", "hall_of_fame", "inheritance_formations", "characters"):
+            for key in ("hall_of_fame", "inheritance_formations", "characters"):
                 self._clear_and_fill(key, [], lambda _item: ())
+            self._support_owned_view_items = []
+            self.support_grid.set_items([])
+            self._populate_support_picker_list([])
+            self._refresh_support_formations(None)
         else:
-            self._clear_and_fill("support_cards", self.service.account_library.list_support_cards(account_id), lambda item: (item.card_id, item.display_name, item.rarity, item.card_type, item.level, item.limit_break))
-            self._clear_and_fill("support_formations", self.service.formations.list_support(account_id), lambda item: (item.preset_id, item.name, ",".join(item.own_card_ids), item.friend_card_id))
+            support_cards = self.service.account_library.list_support_cards(account_id)
+            self._support_owned_view_items = self._support_card_view_items(support_cards)
+            self._refresh_support_formations(account_id)
             self._clear_and_fill("hall_of_fame", self.service.account_library.list_hall_of_fame(account_id), lambda item: (item.entry_id, item.display_name, item.rank, item.rating, item.scenario))
             self._clear_and_fill("inheritance_formations", self.service.formations.list_inheritance(account_id), lambda item: (item.preset_id, item.name, ",".join(item.parent_entry_ids), f"セット{item.game_set_index} / 第{item.slot_index}栏"))
             self._clear_and_fill("characters", self.service.account_library.list_characters(account_id), lambda item: (item.item_id, item.display_name, item.rarity, item.variant, item.limit_break))
+        self._support_catalog_view_items()
+        self._update_support_library_buttons()
+        self._apply_support_picker_filter()
         definitions = self.service.races.list_definitions()
         self._clear_and_fill("race_definitions", definitions, lambda item: (item.race_id, item.display_name, item.grade, item.venue, item.surface, item.distance))
         schedules = self.service.races.list_schedules()
@@ -879,14 +1806,6 @@ class FormationPage(BasePage):
             return
         self._refresh_data()
 
-    def _fill_support_ids(self) -> None:
-        selected = self.trees["support_cards"].selection()
-        cards = [self.rows["support_cards"][int(index)] for index in selected]
-        if len(cards) != 5:
-            messagebox.showwarning("需要五张卡", "请在库存列表中准确选择五张自身支援卡。", parent=self)
-            return
-        self.support_own_ids.set(",".join(item.card_id for item in cards))
-
     def _fill_parent_ids(self) -> None:
         selected = self.trees["hall_of_fame"].selection()
         entries = [self.rows["hall_of_fame"][int(index)] for index in selected]
@@ -898,15 +1817,131 @@ class FormationPage(BasePage):
     def _save_support_formation(self) -> None:
         account_id = self._account_id()
         if not account_id:
+            messagebox.showwarning("没有账号", "请先登记账号，再保存支援卡编成。", parent=self)
             return
-        own = [item.strip() for item in self.support_own_ids.get().split(",") if item.strip()]
-        friend = self.support_friend_id.get().strip()
-        if len(own) != 5 or not friend:
+        own_choices = self.support_deck.own_choices()
+        friend_choice = self.support_deck.friend_choice()
+        if len(own_choices) != 5 or friend_choice is None:
             messagebox.showwarning("编成不完整", "需要五张自身支援卡和一个好友位。", parent=self)
             return
-        preset = SupportFormationPreset(f"support_{uuid.uuid4().hex[:12]}", account_id, self.support_preset_name.get().strip() or "支援卡编成", own, friend)
+        preset_id = self._loaded_support_preset_id or f"support_{uuid.uuid4().hex[:12]}"
+        name = self.support_preset_name.get().strip() or "支援卡编成"
+        preset = SupportFormationPreset(
+            preset_id,
+            account_id,
+            name,
+            [choice.card_id for choice in own_choices],
+            friend_choice.card_id,
+        )
+        preset.metadata = {
+            "schema": "uma.support_formation.v2",
+            "own_cards": [
+                {
+                    "card_id": choice.card_id,
+                    "display_name": choice.display_name,
+                    "rarity": choice.rarity,
+                    "card_type": choice.card_type,
+                    "level": choice.level,
+                    "limit_break": choice.limit_break,
+                }
+                for choice in own_choices
+            ],
+            "friend_card": {
+                "card_id": friend_choice.card_id,
+                "display_name": friend_choice.display_name,
+                "rarity": friend_choice.rarity,
+                "card_type": friend_choice.card_type,
+                "u_tools_id": friend_choice.metadata.get("u_tools_id"),
+            },
+        }
         self.service.formations.save_support(preset)
+        self._loaded_support_preset_id = preset_id
         self._refresh_data()
+        for label, mapped_id in self._support_formation_map.items():
+            if mapped_id == preset_id:
+                self.support_formation_combo.set(label)
+                break
+        self.support_saved_status.configure(text=f"已保存：{name}")
+        self.support_picker_hint.configure(text=f"已保存方案：{name}")
+
+    def _load_selected_support_formation(self) -> None:
+        preset_id = self._support_formation_map.get(self.support_formation_combo.get())
+        if not preset_id:
+            messagebox.showinfo("选择方案", "请先选择一个已保存的支援卡方案。", parent=self)
+            return
+        preset = self._support_formation_by_id.get(preset_id)
+        if preset is None:
+            self._refresh_data()
+            preset = self._support_formation_by_id.get(preset_id)
+        if preset is None:
+            messagebox.showwarning("方案不存在", "该方案已被删除。", parent=self)
+            return
+        owned_by_id = {item.key: item for item in self._support_owned_view_items}
+        catalog_items = self._support_catalog_view_items()
+        catalog_by_id = {item.key: item for item in catalog_items}
+        metadata = preset.metadata if isinstance(preset.metadata, dict) else {}
+        own_metadata = metadata.get("own_cards") if isinstance(metadata.get("own_cards"), list) else []
+        slots: list[SupportCardChoice | None] = []
+        for index, card_id in enumerate(preset.own_card_ids[:5]):
+            view_item = owned_by_id.get(card_id)
+            if view_item is not None:
+                slots.append(self._choice_from_support_view_item(view_item, "own"))
+                continue
+            fallback = own_metadata[index] if index < len(own_metadata) and isinstance(own_metadata[index], dict) else {}
+            slots.append(
+                SupportCardChoice(
+                    card_id=card_id,
+                    display_name=str(fallback.get("display_name") or card_id),
+                    rarity=str(fallback.get("rarity") or ""),
+                    card_type=str(fallback.get("card_type") or ""),
+                    level=int(fallback.get("level") or 0),
+                    limit_break=int(fallback.get("limit_break") or 0),
+                    source="own",
+                    metadata=dict(fallback),
+                )
+            )
+        while len(slots) < 5:
+            slots.append(None)
+
+        friend_meta = metadata.get("friend_card") if isinstance(metadata.get("friend_card"), dict) else {}
+        friend_name = str(friend_meta.get("display_name") or "")
+        friend_view = catalog_by_id.get(preset.friend_card_id)
+        if friend_view is None and preset.friend_card_id in owned_by_id:
+            matched = self.service.match_support_card_catalog(owned_by_id[preset.friend_card_id].title)
+            if matched is not None:
+                friend_view = catalog_by_id.get(matched.internal_id)
+        if friend_view is None and friend_name:
+            matched = self.service.match_support_card_catalog(friend_name)
+            if matched is not None:
+                friend_view = catalog_by_id.get(matched.internal_id)
+        if friend_view is not None:
+            slots.append(self._choice_from_support_view_item(friend_view, "friend"))
+        elif preset.friend_card_id:
+            slots.append(
+                SupportCardChoice(
+                    card_id=preset.friend_card_id,
+                    display_name=friend_name or preset.friend_card_id,
+                    rarity=str(friend_meta.get("rarity") or ""),
+                    card_type=str(friend_meta.get("card_type") or ""),
+                    source="catalog",
+                    metadata=dict(friend_meta),
+                )
+            )
+        else:
+            slots.append(None)
+        self.support_deck.set_slots(slots)
+        self._loaded_support_preset_id = preset.preset_id
+        self.support_preset_name.set(preset.name)
+        self.support_library_mode = "own"
+        self.support_rarity_filter = "全部"
+        self.support_search_var.set("")
+        next_slot = self.support_deck.first_empty_own_slot()
+        self.support_deck.set_active_slot(next_slot if next_slot is not None else 0)
+        self._update_support_library_buttons()
+        self._update_support_rarity_buttons()
+        self._apply_support_picker_filter()
+        self.support_saved_status.configure(text=f"已载入：{preset.name}")
+        self.support_picker_hint.configure(text=f"已载入方案：{preset.name}")
 
     def _save_inheritance_formation(self) -> None:
         account_id = self._account_id()
@@ -962,8 +1997,32 @@ class FormationPage(BasePage):
 
     def _delete_support_card(self) -> None:
         account_id = self._account_id()
-        if account_id:
-            self._delete_selected("support_cards", lambda item: self.service.account_library.delete_support_card(account_id, item.card_id))
+        if not account_id:
+            return
+        if self.support_library_mode == "friend":
+            messagebox.showinfo("好友借卡资料库", "好友借卡位使用完整资料库，不能从这里删除库存。", parent=self)
+            return
+        if self.support_view_mode == "grid":
+            selected = self.support_grid.selected_items()
+            if not selected:
+                messagebox.showinfo("选择条目", "请先点击选择一张支援卡。", parent=self)
+                return
+            item = selected[0]
+        else:
+            selection = self.trees["support_cards"].selection()
+            if not selection:
+                messagebox.showinfo("选择条目", "请先选择一张库存支援卡。", parent=self)
+                return
+            try:
+                item = self.rows["support_cards"][int(selection[0])]
+            except (KeyError, IndexError, ValueError):
+                return
+        card_id = item.key
+        self.service.account_library.delete_support_card(account_id, card_id)
+        for index, choice in enumerate(self.support_deck.slots):
+            if choice is not None and choice.source == "own" and choice.card_id == card_id:
+                self.support_deck.clear_slot(index)
+        self._refresh_data()
 
     def _delete_hall(self) -> None:
         account_id = self._account_id()
@@ -976,7 +2035,15 @@ class FormationPage(BasePage):
             self._delete_selected("characters", lambda item: self.service.account_library.delete_character(account_id, item.item_id))
 
     def _delete_support_formation(self) -> None:
-        self._delete_selected("support_formations", lambda item: self.service.formations.delete_support(item.preset_id))
+        preset_id = self._support_formation_map.get(self.support_formation_combo.get())
+        if not preset_id:
+            messagebox.showinfo("选择方案", "请先选择要删除的支援卡方案。", parent=self)
+            return
+        self.service.formations.delete_support(preset_id)
+        if self._loaded_support_preset_id == preset_id:
+            self._loaded_support_preset_id = None
+        self._refresh_data()
+        self.support_picker_hint.configure(text="已删除支援卡方案")
 
     def _delete_inheritance_formation(self) -> None:
         self._delete_selected("inheritance_formations", lambda item: self.service.formations.delete_inheritance(item.preset_id))
@@ -1085,7 +2152,7 @@ class DevicePage(BasePage):
         top = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
         top.pack(fill="x")
         ttk.Label(top, text="平台／连接方式", style="Section.TLabel").pack(side="left", padx=(16, 10), pady=16)
-        self.backend_combo = ttk.Combobox(top, state="readonly", width=34)
+        self.backend_combo = ttk.Combobox(top, state="readonly", width=28)
         self.backend_combo.pack(side="left", padx=6)
         self.backend_combo.bind("<<ComboboxSelected>>", lambda _e: self._show_backend())
         ttk.Button(top, text="刷新设备", style="Accent.TButton", command=self._refresh_devices).pack(side="left", padx=8)
@@ -1100,11 +2167,11 @@ class DevicePage(BasePage):
         self.tree.heading("serial", text="序列／进程引用")
         self.tree.heading("resolution", text="分辨率")
         self.tree.heading("connected", text="已连接")
-        self.tree.column("name", width=260)
-        self.tree.column("id", width=230)
-        self.tree.column("serial", width=150)
-        self.tree.column("resolution", width=130)
-        self.tree.column("connected", width=80, anchor="center")
+        self.tree.column("name", width=220)
+        self.tree.column("id", width=200)
+        self.tree.column("serial", width=130)
+        self.tree.column("resolution", width=110)
+        self.tree.column("connected", width=70, anchor="center")
         self.tree.pack(fill="both", expand=True)
 
     def refresh(self) -> None:
@@ -1193,15 +2260,22 @@ class StaminaPage(BasePage):
         form = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
         form.pack(fill="x")
         self.vars: dict[str, tk.StringVar] = {key: tk.StringVar() for key in ("account", "item_id", "name", "quantity", "effect", "expires")}
-        ttk.Label(form, text="账号", style="Card.TLabel").grid(row=0, column=0, sticky="w", padx=12, pady=(14, 4))
-        self.account_combo = ttk.Combobox(form, textvariable=self.vars["account"], state="readonly", width=24)
-        self.account_combo.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 12))
-        for column, (key, label, width) in enumerate([("item_id", "道具 ID", 14), ("name", "名称", 18), ("quantity", "数量", 8), ("effect", "效果", 18), ("expires", "有效期 ISO（可选）", 18)], start=1):
-            ttk.Label(form, text=label, style="Card.TLabel").grid(row=0, column=column, sticky="w", padx=8, pady=(14, 4))
-            ttk.Entry(form, textvariable=self.vars[key], width=width).grid(row=1, column=column, sticky="ew", padx=8, pady=(0, 12))
-        ttk.Button(form, text="写入／更新库存", style="Accent.TButton", command=self._save_item).grid(row=1, column=6, padx=12, pady=(0, 12))
+        form_row_one = tk.Frame(form, bg=COLORS["surface"])
+        form_row_one.pack(fill="x", padx=6, pady=(7, 3))
+        ttk.Label(form_row_one, text="账号", style="Card.TLabel").pack(side="left", padx=(4, 4))
+        self.account_combo = ttk.Combobox(form_row_one, textvariable=self.vars["account"], state="readonly", width=20)
+        self.account_combo.pack(side="left", padx=(0, 10))
+        for key, label, width in [("item_id", "道具 ID", 12), ("name", "名称", 16), ("quantity", "数量", 6)]:
+            ttk.Label(form_row_one, text=label, style="Card.TLabel").pack(side="left", padx=(4, 4))
+            ttk.Entry(form_row_one, textvariable=self.vars[key], width=width).pack(side="left", padx=(0, 8))
+        form_row_two = tk.Frame(form, bg=COLORS["surface"])
+        form_row_two.pack(fill="x", padx=6, pady=(3, 7))
+        for key, label, width in [("effect", "效果", 22), ("expires", "有效期 ISO（可选）", 24)]:
+            ttk.Label(form_row_two, text=label, style="Card.TLabel").pack(side="left", padx=(4, 4))
+            ttk.Entry(form_row_two, textvariable=self.vars[key], width=width).pack(side="left", padx=(0, 8), fill="x", expand=key == "effect")
+        ttk.Button(form_row_two, text="写入／更新库存", style="Accent.TButton", command=self._save_item).pack(side="left", padx=(4, 0))
         self.tree = ttk.Treeview(self, columns=("id", "name", "quantity", "effect", "expires", "checked"), show="headings")
-        for column, title, width in [("id", "道具 ID", 150), ("name", "名称", 200), ("quantity", "数量", 80), ("effect", "效果", 240), ("expires", "有效期", 180), ("checked", "最近核对", 190)]:
+        for column, title, width in [("id", "道具 ID", 110), ("name", "名称", 150), ("quantity", "数量", 60), ("effect", "效果", 180), ("expires", "有效期", 130), ("checked", "最近核对", 150)]:
             self.tree.heading(column, text=title)
             self.tree.column(column, width=width)
         self.tree.pack(fill="both", expand=True, pady=(14, 0))
@@ -1325,6 +2399,9 @@ class RuntimePage(BasePage):
     def __init__(self, parent, app):
         super().__init__(parent, app)
         self.preview_image = None
+        self.detected_display_mode = normalize_display_mode(self.service.settings().display_mode)
+        self._preview_source_path: Path | None = None
+        self._preview_fit_job: str | None = None
         self.header("运行状态", "任务启动后在此显示当前任务、游戏画面、最近结果与账号识别绑定。")
         self.current_card = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
         self.current_card.pack(fill="x")
@@ -1344,12 +2421,14 @@ class RuntimePage(BasePage):
         self.operation_pause_button.pack(side="right")
         body = tk.Frame(self, bg=COLORS["background"])
         body.pack(fill="both", expand=True, pady=(14, 0))
-        left = tk.Frame(body, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1, width=430)
+        left = tk.Frame(body, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1, width=340)
         left.pack(side="left", fill="y", padx=(0, 14))
         left.pack_propagate(False)
+        self.preview_panel = left
         ttk.Label(left, text="游戏实时画面", style="Section.TLabel").pack(anchor="w", padx=14, pady=(14, 8))
-        self.preview_label = tk.Label(left, text="尚未刷新画面", bg="#1F1D1B", fg="#D7CEC5", height=26, width=48)
+        self.preview_label = tk.Label(left, text="尚未刷新画面", bg="#1F1D1B", fg="#D7CEC5", height=1, width=1)
         self.preview_label.pack(fill="both", expand=True, padx=14)
+        self.preview_label.bind("<Configure>", self._schedule_preview_fit, add="+")
         preview_bar = tk.Frame(left, bg=COLORS["surface"])
         preview_bar.pack(fill="x", padx=14, pady=12)
         ttk.Button(preview_bar, text="刷新游戏画面", style="Accent.TButton", command=self._refresh_screen).pack(side="left")
@@ -1360,21 +2439,21 @@ class RuntimePage(BasePage):
         task_card = tk.Frame(right, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
         task_card.pack(fill="x")
         ttk.Label(task_card, text="当前任务与账号", style="Section.TLabel").pack(anchor="w", padx=16, pady=(14, 6))
-        self.task_summary = tk.Label(task_card, text="", bg=COLORS["surface"], fg=COLORS["text"], justify="left", anchor="w", font=("Microsoft YaHei UI", 10))
+        self.task_summary = tk.Label(task_card, text="", bg=COLORS["surface"], fg=COLORS["text"], justify="left", anchor="w", wraplength=420, font=("Microsoft YaHei UI", 10))
         self.task_summary.pack(fill="x", padx=16, pady=(0, 12))
         flow_card = tk.Frame(right, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
         flow_card.pack(fill="x", pady=(12, 0))
         ttk.Label(flow_card, text="账号识别流程", style="Section.TLabel").pack(anchor="w", padx=16, pady=(14, 6))
         steps = "\n".join(f"{index + 1}. {step.description}" for index, step in enumerate(account_identification_steps()))
-        ttk.Label(flow_card, text=steps, style="CardMuted.TLabel", justify="left").pack(anchor="w", padx=16)
+        ttk.Label(flow_card, text=steps, style="CardMuted.TLabel", justify="left", wraplength=420).pack(anchor="w", padx=16)
         form = tk.Frame(flow_card, bg=COLORS["surface"])
         form.pack(fill="x", padx=16, pady=12)
         self.trainer_id_var = tk.StringVar()
         self.trainer_name_var = tk.StringVar()
         ttk.Label(form, text="训练员 ID", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=5)
-        ttk.Entry(form, textvariable=self.trainer_id_var, width=22).grid(row=0, column=1, padx=(8, 14), pady=5)
+        ttk.Entry(form, textvariable=self.trainer_id_var, width=14).grid(row=0, column=1, padx=(8, 12), pady=5)
         ttk.Label(form, text="昵称", style="Card.TLabel").grid(row=0, column=2, sticky="w", pady=5)
-        ttk.Entry(form, textvariable=self.trainer_name_var, width=28).grid(row=0, column=3, padx=(8, 0), pady=5)
+        ttk.Entry(form, textvariable=self.trainer_name_var, width=18).grid(row=0, column=3, padx=(8, 0), pady=5)
         buttons = tk.Frame(flow_card, bg=COLORS["surface"])
         buttons.pack(fill="x", padx=16, pady=(0, 14))
         ttk.Button(buttons, text="打开资料页并识别", command=self._open_profile_and_read).pack(side="left")
@@ -1383,7 +2462,7 @@ class RuntimePage(BasePage):
         recent_card = tk.Frame(right, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
         recent_card.pack(fill="both", expand=True, pady=(12, 0))
         ttk.Label(recent_card, text="最近一次任务", style="Section.TLabel").pack(anchor="w", padx=16, pady=(14, 6))
-        self.recent_text = tk.Text(recent_card, relief="flat", bg=COLORS["surface"], fg=COLORS["text"], height=7, wrap="word", font=("Microsoft YaHei UI", 10))
+        self.recent_text = tk.Text(recent_card, relief="flat", bg=COLORS["surface"], fg=COLORS["text"], height=7, width=20, wrap="word", font=("Microsoft YaHei UI", 10))
         self.recent_text.pack(fill="both", expand=True, padx=16, pady=(0, 14))
         self.recent_text.configure(state="disabled")
         self._last_operation_state = ""
@@ -1510,17 +2589,66 @@ class RuntimePage(BasePage):
             captured = backend.capture_game_viewport()
             path = self.service.paths.screenshots_dir / "runtime-latest.png"
             save_bgra_png(path, captured)
-            image = tk.PhotoImage(file=str(path))
-            factor = max(1, image.width() // 380, image.height() // 420)
-            if factor > 1:
-                image = image.subsample(factor, factor)
-            self.preview_image = image
-            self.preview_label.configure(image=image, text="")
-            self.screen_status.configure(text=f"已捕获 {captured.width}×{captured.height}")
-            self.service.event_log.write("runtime.capture", "已刷新游戏画面", width=captured.width, height=captured.height)
+            detected_mode = viewport_display_mode(captured.width, captured.height)
+            self.detected_display_mode = detected_mode
+            self._preview_source_path = path
+            self.preview_panel.configure(width=360 if detected_mode == "landscape" else 260)
+            self.update_idletasks()
+            self._render_preview_image()
+            mode_text = "横屏" if detected_mode == "landscape" else "竖屏"
+            self.screen_status.configure(text=f"{mode_text} · {captured.width}×{captured.height}")
+            self.service.event_log.write(
+                "runtime.capture",
+                "已刷新游戏画面",
+                width=captured.width,
+                height=captured.height,
+                detected_display_mode=detected_mode,
+            )
         except Exception as exc:
             self.screen_status.configure(text="画面刷新失败")
             messagebox.showerror("刷新画面失败", str(exc), parent=self)
+
+    def _schedule_preview_fit(self, _event=None) -> None:
+        if self._preview_source_path is None:
+            return
+        if self._preview_fit_job is not None:
+            try:
+                self.after_cancel(self._preview_fit_job)
+            except tk.TclError:
+                pass
+        self._preview_fit_job = self.after(120, self._run_preview_fit)
+
+    def _run_preview_fit(self) -> None:
+        self._preview_fit_job = None
+        self._render_preview_image()
+
+    def _render_preview_image(self) -> None:
+        source = self._preview_source_path
+        if source is None or not source.is_file():
+            return
+        if self._preview_fit_job is not None:
+            try:
+                self.after_cancel(self._preview_fit_job)
+            except tk.TclError:
+                pass
+            self._preview_fit_job = None
+        available_w = self.preview_label.winfo_width() - 4
+        available_h = self.preview_label.winfo_height() - 4
+        if available_w <= 4 or available_h <= 4:
+            available_w = 320 if self.detected_display_mode == "landscape" else 220
+            available_h = 320
+        try:
+            from PIL import Image
+
+            preview_path = self.service.paths.cache_dir / "runtime-preview.png"
+            with Image.open(source) as image:
+                preview = image.convert("RGB")
+                preview.thumbnail((available_w, available_h), Image.Resampling.LANCZOS)
+                preview.save(preview_path, format="PNG", optimize=True)
+            self.preview_image = tk.PhotoImage(master=self, file=str(preview_path))
+            self.preview_label.configure(image=self.preview_image, text="")
+        except Exception:
+            return
 
     def _open_profile_and_read(self) -> None:
         try:
@@ -1607,10 +2735,10 @@ class UsagePage(BasePage):
         self.month_label = ttk.Label(summary, text="", style="Card.TLabel", font=("Microsoft YaHei UI", 11))
         self.month_label.pack(anchor="w", padx=18, pady=(3, 14))
         ttk.Label(self, text="本月按模型", style="Section.TLabel").pack(anchor="w", pady=(4, 4))
-        self.model_tree = self._usage_tree([("provider", "服务商", 140), ("model", "模型", 240), ("calls", "次数", 90), ("tokens", "Token", 130)], height=5)
+        self.model_tree = self._usage_tree([("provider", "服务商", 130), ("model", "模型", 210), ("calls", "次数", 80), ("tokens", "Token", 120)], height=5)
         ttk.Label(self, text="最近调用", style="Section.TLabel").pack(anchor="w", pady=(10, 4))
         self.recent_tree = self._usage_tree(
-            [("time", "时间", 170), ("purpose", "用途", 150), ("model", "模型", 190), ("prompt", "输入", 100), ("completion", "输出", 100), ("total", "合计", 110)],
+            [("time", "时间", 160), ("purpose", "用途", 140), ("model", "模型", 180), ("prompt", "输入", 90), ("completion", "输出", 90), ("total", "合计", 100)],
             height=12,
         )
 

@@ -111,6 +111,38 @@ class CatalogService:
             rows = connection.execute("SELECT * FROM catalog_versions ORDER BY created_at DESC").fetchall()
         return [dict(row) for row in rows]
 
+    def version_info(self, version: str) -> dict[str, Any] | None:
+        with self.database.connection() as connection:
+            row = connection.execute("SELECT * FROM catalog_versions WHERE version = ?", (version,)).fetchone()
+        return dict(row) if row else None
+
+    def list_models(self, category: str | None = None) -> list[CatalogItem]:
+        version = self.active_version()
+        if not version:
+            return []
+        sql = "SELECT * FROM catalog_items WHERE version = ?"
+        parameters: list[Any] = [version]
+        if category:
+            sql += " AND category = ?"
+            parameters.append(category)
+        sql += " ORDER BY category, internal_id"
+        with self.database.connection() as connection:
+            rows = connection.execute(sql, parameters).fetchall()
+        result: list[CatalogItem] = []
+        for row in rows:
+            result.append(
+                CatalogItem(
+                    internal_id=row["internal_id"],
+                    canonical_name=row["canonical_name"],
+                    category=row["category"],
+                    aliases=json.loads(row["aliases_json"]),
+                    provenance=json.loads(row["provenance_json"]),
+                    enabled=bool(row["enabled"]),
+                    metadata=json.loads(row["metadata_json"]),
+                )
+            )
+        return result
+
     def _items_for_version(self, version: str | None) -> dict[str, dict[str, Any]]:
         if not version:
             return {}
