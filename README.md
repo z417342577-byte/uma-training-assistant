@@ -43,16 +43,35 @@
 开发环境启动桌面应用：
 
 ```powershell
-$env:PYTHONPATH = "$PWD\src"
-.\venv\Scripts\python.exe -m uma_assistant
+.\start.ps1
 ```
 
-没有现成虚拟环境时：
+也可以直接双击 `start.cmd`。`start.cmd` 会隐藏 PowerShell 并在后台启动由 `.venv` 管理的桌面界面，适合日常使用；`start.ps1` 适合在终端中查看输出和调试。
+
+源码启动脚本会依次执行：
+
+1. 读取 `UMA_PYTHON` 环境变量指定的 Python（如已设置）。
+2. 复用项目 `.venv\Scripts\python.exe`。
+3. 查找 `uv` 管理的 Python 3.10+、标准 Python 安装目录和可用的 `py`／`python` 命令。
+4. 忽略无法执行的 Windows Store `WindowsApps\python.exe` 占位别名。
+5. 没有 `.venv` 时用找到的 Python 3.10+ 自动创建 `--without-pip` 隔离环境，不访问网络。
+6. 验证 Python 版本、`tkinter` 和 `sqlite3`，设置 UTF-8 与 `PYTHONPATH` 后启动。
+
+常用源码启动命令：
 
 ```powershell
-python -m venv .venv
-$env:PYTHONPATH = "$PWD\src"
-.\venv\Scripts\python.exe -m uma_assistant
+.\start.ps1 -ShowEnvironment
+.\start.ps1 -Doctor
+.\start.ps1 -Mode cli devices
+.\start.ps1 -Mode cli scan-devices steam_pc
+.\start.ps1 -Recreate
+```
+
+如果系统找不到完整 Python，可显式指定：
+
+```powershell
+$env:UMA_PYTHON = "C:\Path\To\Python310\python.exe"
+.\start.ps1 -Recreate
 ```
 
 ## 命令行
