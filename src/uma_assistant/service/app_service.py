@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 import threading
 import uuid
@@ -263,6 +264,87 @@ class AppService:
                 except UiPackError:
                     continue
         return self._ui_pack_cache
+
+    def visual_fingerprint_index(self):
+        from uma_assistant.recognition.image_analysis import VisualFingerprintIndex
+
+        path = self.paths.shared_icon_index_file
+        if path.is_file():
+            try:
+                return VisualFingerprintIndex.load(path)
+            except (OSError, ValueError, json.JSONDecodeError):
+                pass
+        return VisualFingerprintIndex()
+
+    def rebuild_library_fingerprint_index(self, account_id: str | None = None) -> dict[str, int]:
+        from uma_assistant.recognition.image_analysis import VisualFingerprintIndex
+
+        existing = self.visual_fingerprint_index() if account_id else VisualFingerprintIndex()
+        accounts = self.accounts.list()
+        if account_id:
+            accounts = [item for item in accounts if item["account_id"] == account_id]
+        counts = {"support_cards": 0, "characters": 0, "hall_of_fame": 0}
+        for account in accounts:
+            identifier = account["account_id"]
+            for card in self.account_library.list_support_cards(identifier):
+                if not card.fingerprint:
+                    continue
+                existing.add_fingerprint(
+                    f"support:{identifier}:{card.card_id}",
+                    card.fingerprint,
+                    label=card.display_name,
+                    metadata={
+                        "kind": "support_card",
+                        "account_id": identifier,
+                        "card_id": card.card_id,
+                        "display_name": card.display_name,
+                        "rarity": card.rarity,
+                        "card_type": card.card_type,
+                        "level": card.level,
+                        "limit_break": card.limit_break,
+                    },
+                )
+                counts["support_cards"] += 1
+            for character in self.account_library.list_characters(identifier):
+                if not character.fingerprint:
+                    continue
+                existing.add_fingerprint(
+                    f"character:{identifier}:{character.item_id}",
+                    character.fingerprint,
+                    label=character.display_name,
+                    metadata={
+                        "kind": "character_card",
+                        "account_id": identifier,
+                        "item_id": character.item_id,
+                        "display_name": character.display_name,
+                        "rarity": character.rarity,
+                        "variant": character.variant,
+                        "limit_break": character.limit_break,
+                    },
+                )
+                counts["characters"] += 1
+            for entry in self.account_library.list_hall_of_fame(identifier):
+                if not entry.fingerprint:
+                    continue
+                existing.add_fingerprint(
+                    f"hall:{identifier}:{entry.entry_id}",
+                    entry.fingerprint,
+                    label=entry.display_name,
+                    metadata={
+                        "kind": "hall_of_fame",
+                        "account_id": identifier,
+                        "entry_id": entry.entry_id,
+                        "display_name": entry.display_name,
+                        "variant": entry.variant,
+                        "rank": entry.rank,
+                        "rating": entry.rating,
+                    },
+                )
+                counts["hall_of_fame"] += 1
+        path = existing.save(self.paths.shared_icon_index_file)
+        report = {"total": len(existing.entries), **counts, "path": str(path)}
+        self.event_log.write("visual_index.rebuilt", "已重建本地图像指纹索引", **report)
+        return report
 
     def task_click_executor(self, task: MultiRoundTask | None = None, *, settle_seconds: float = 0.25) -> GameClickExecutor:
         task = task or self.active_task()
@@ -834,6 +916,7 @@ class AppService:
                 max_consecutive_failures=settings.scan_consecutive_failures,
                 event_log=self.event_log,
                 control=control,
+                fingerprint_index=self.visual_fingerprint_index(),
             )
             self.event_log.write("inventory_scan.started", "库存只读扫描开始", scan_type=scan_type, account_id=account_id)
             result = scanner.scan(scan_type, account_id, backend, self.paths.screenshots_dir)
@@ -964,6 +1047,7 @@ class AppService:
                 max_consecutive_failures=settings.scan_consecutive_failures,
                 event_log=self.event_log,
                 control=control,
+                fingerprint_index=self.visual_fingerprint_index(),
             )
             result = scanner.scan("support_cards", account_id, backend, self.paths.screenshots_dir)
             self.event_log.write(
@@ -1046,6 +1130,8 @@ class AppService:
         else:
             raise ValueError(f"不支持的扫描类型：{result.scan_type}")
         report = {"scan_type": result.scan_type, "account_id": account_id, "imported": count, "screens": result.screens}
+        if result.scan_type in {"support_cards", "characters", "hall_of_fame"}:
+            self.rebuild_library_fingerprint_index(account_id)
         self.event_log.write("inventory_scan.imported", "扫描结果已导入账号库存", **report)
         return report
 
@@ -1082,7 +1168,7 @@ class AppService:
 
         timestamp = time.strftime("%Y%m%d-%H%M%S")
         output = self.paths.exports_dir / f"replay-pages-{timestamp}.json"
-        report = replay_page_classification(directory, output_path=output)
+        report = replay_page_classification(directory, ui_pack=self.ui_pack(), output_path=output)
         self.event_log.write(
             "replay.pages.completed",
             "离线页面回放完成",

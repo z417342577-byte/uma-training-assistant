@@ -31,7 +31,7 @@
 
 按方案章节逐项核对的结果见 [docs/v0.3-conformance.md](docs/v0.3-conformance.md)。该矩阵区分已实现、部分实现、接口预留和未实现，并列出每项对应的源码位置。
 
-本工作区已通过便携构建脚本生成 `release/` 下的未签名引导 EXE、安装 EXE、卸载内嵌资源、23.7 MB 运行时包、发布清单和 SHA-256；已在隔离目录完成安装、运行环境下载校验、切换、账户创建和卸载的端到端验收。
+本工作区已通过便携构建脚本生成 `release/` 下的未签名引导 EXE、安装 EXE、卸载内嵌资源、85.0 MB 运行时包、发布清单和 SHA-256；已在隔离目录完成安装、运行环境下载校验、切换、账户创建和卸载的端到端验收。
 
 ## 平台状态
 
@@ -47,8 +47,7 @@
 ## 运行环境
 
 - Python 3.10 及以上。
-- 首版桌面界面与核心逻辑只使用 Python 标准库，可在 Windows 10/11 x64 直接运行。
-- 视觉相关可选依赖定义在 `pyproject.toml` 的 `vision` extra 中。
+- 桌面界面、数据库、OCR 与任务控制继续使用 Python 标准库；图像分析使用 `numpy`、`opencv-python-headless` 和 `pillow`，定义在 `pyproject.toml` 的核心 `dependencies` 中。
 - 打包依赖定义在 `build` extra 中。
 
 开发环境启动桌面应用：
@@ -65,8 +64,9 @@
 2. 复用项目 `.venv\Scripts\python.exe`。
 3. 查找 `uv` 管理的 Python 3.10+、标准 Python 安装目录和可用的 `py`／`python` 命令。
 4. 忽略无法执行的 Windows Store `WindowsApps\python.exe` 占位别名。
-5. 没有 `.venv` 时用找到的 Python 3.10+ 自动创建 `--without-pip` 隔离环境，不访问网络。
-6. 验证 Python 版本、`tkinter` 和 `sqlite3`，设置 UTF-8 与 `PYTHONPATH` 后启动。
+5. 没有 `.venv` 时用找到的 Python 3.10+ 自动创建隔离环境。
+6. 检查 NumPy、OpenCV headless 和 Pillow；首次缺失时自动安装到 `.venv`，之后直接复用。
+7. 验证 Python 版本、`tkinter` 和 `sqlite3`，设置 UTF-8 与 `PYTHONPATH` 后启动。
 
 常用源码启动命令：
 
@@ -94,6 +94,8 @@ $env:PYTHONPATH = "$PWD\src"
 .\venv\Scripts\python.exe -m uma_assistant scan-devices steam_pc
 .\venv\Scripts\python.exe -m uma_assistant accounts add "测试账号"
 .\venv\Scripts\python.exe -m uma_assistant catalog status
+.\venv\Scripts\python.exe -m uma_assistant visual-index status
+.\venv\Scripts\python.exe -m uma_assistant visual-index rebuild
 ```
 
 目录数据包示例位于 [docs/catalog-package-example.json](docs/catalog-package-example.json)。导入必须先生成差异预览并显式确认。
@@ -184,6 +186,8 @@ Steam 设备列表只保留可见且有有效客户区的游戏主窗口，不�
 当前版本已增加 Windows DPAPI 本机凭据存储：在设置页输入的 API Key 使用当前 Windows 用户的 DPAPI 加密，保存在 `data\secrets`，界面和日志只显示是否已保存；环境变量仍作为备用来源。
 
 Windows OCR 使用常驻 PowerShell/WinRT 服务：Python 通过 `CREATE_NO_WINDOW` 隐藏启动一次 PowerShell，后续通过 stdin/stdout 单行 JSON 发送图片路径、裁剪区域和语言；PowerShell 内按语言缓存 `OcrEngine`，进程意外退出时 Python 会自动重启并重试当前识别请求，不新增第三方依赖。
+
+图像识别核心位于 `recognition/image_analysis.py`：统一转换 BGRA 截图，提供归一化 ROI、灰度帧差、HSV 颜色比例、OpenCV 区域内模板匹配和 dHash 图像指纹。页面导航会用素材包模板匹配结果补充或纠正 OCR 页面判断；离线页面回放同样记录 OCR 页面、视觉页面和匹配分数。支援卡详情扫描会从卡面插画区域生成 16 位十六进制图像指纹并写入库存记录，本地指纹索引默认保存在 `data\shared\icon-index\fingerprints.json`；确认导入库存后会自动重建索引，下次扫描时把相似本地记录作为模型提示（仅作辅助，最终仍核对当前截图），也可用 `visual-index rebuild`／`visual-index query` 手动重建和查询。
 
 账号资料包格式示例位于 [docs/account-library-package-example.json](docs/account-library-package-example.json)。导入前会显示各分类数量并要求确认；未配置视觉模型时库存扫描会提示转到 AI 模型设置，比赛日程扫描仍保持独立暂停状态直到实机日历流程完成标定。
 

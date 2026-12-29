@@ -8,14 +8,14 @@ version = "0.1.0"
 description = "Windows desktop training supervisor for Umamusume Pretty Derby Japanese client"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = []
-
-[project.optional-dependencies]
-vision = [
+dependencies = [
   "numpy>=1.26,<2; python_version < '3.13'",
-  "opencv-python-headless>=4.10",
+  "numpy>=2,<3; python_version >= '3.13'",
+  "opencv-python-headless>=4.11,<5",
   "pillow>=10",
 ]
+
+[project.optional-dependencies]
 dev = [
   "pytest>=8",
   "coverage>=7",

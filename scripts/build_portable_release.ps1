@@ -16,6 +16,18 @@ $Csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path -LiteralPath $Csc)) { throw "未找到 Windows .NET Framework C# 编译器：$Csc" }
 $ProjectPython = Join-Path $Root ".venv\Scripts\python.exe"
 if (-not (Test-Path -LiteralPath $ProjectPython)) { $ProjectPython = $PythonExe }
+$CoreProbe = "import numpy, cv2, PIL; raise SystemExit(0)"
+& $ProjectPython -c $CoreProbe
+if ($LASTEXITCODE) {
+    throw "项目虚拟环境缺少核心图像依赖；请先运行 start.ps1 或安装 numpy、opencv-python-headless、pillow"
+}
+$ProjectSite = Join-Path $Root ".venv\Lib\site-packages"
+if (-not (Test-Path -LiteralPath $ProjectSite)) {
+    $ProjectSite = Join-Path $PythonHome "Lib\site-packages"
+}
+if (-not (Test-Path -LiteralPath $ProjectSite)) {
+    throw "缺少可打包的 site-packages：$ProjectSite"
+}
 
 $NativeDir = Join-Path $Root ".build\native"
 $Payload = Join-Path $Root ".build\runtime-payload"
@@ -59,6 +71,13 @@ New-Item -ItemType Directory -Path (Join-Path $Payload "python"), (Join-Path $Pa
 Get-ChildItem -LiteralPath $PythonHome -Force | Where-Object { $_.Name -notin @('__pycache__') } | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $Payload "python") -Recurse -Force
 }
+$PayloadSite = Join-Path $Payload "python\Lib\site-packages"
+New-Item -ItemType Directory -Path $PayloadSite -Force | Out-Null
+Get-ChildItem -LiteralPath $ProjectSite -Force | Where-Object {
+    $_.Name -notlike '*.whl' -and $_.Name -notlike '*.pth' -and $_.Name -notin @('__pycache__', 'pip', 'setuptools', 'pkg_resources')
+} | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination $PayloadSite -Recurse -Force
+}
 $env:UMA_SOURCE = Join-Path $Root "src\uma_assistant"
 $env:UMA_DEST = Join-Path $Payload "app\uma_assistant"
 & $ProjectPython -c "import os, shutil; shutil.copytree(os.environ['UMA_SOURCE'], os.environ['UMA_DEST'], ignore=shutil.ignore_patterns('__pycache__','*.pyc'))"
@@ -68,7 +87,7 @@ $env:UMA_RESOURCES_DEST = Join-Path $Payload "resources"
 & $ProjectPython -c "import os, shutil; shutil.copytree(os.environ['UMA_RESOURCES_SOURCE'], os.environ['UMA_RESOURCES_DEST'], ignore=shutil.ignore_patterns('__pycache__','*.pyc'))"
 if ($LASTEXITCODE) { throw "内置目录资源打包失败" }
 
-& $ProjectPython "scripts\build_release.py" --artifact-dir $Payload --version $Version --base-url $BaseUrl --relative-urls --executable "python\pythonw.exe" --selftest-file "python\pythonw.exe" --selftest-file "app\uma_assistant\__main__.py" --selftest-file "resources\catalog\base-catalog.json" --selftest-file "resources\ocr\windows_ocr.ps1" --selftest-file "resources\ocr\convert_to_png.ps1" --launch-executable "python\pythonw.exe" --launch-arg=-m --launch-arg uma_assistant --output-dir $Release
+& $ProjectPython "scripts\build_release.py" --artifact-dir $Payload --version $Version --base-url $BaseUrl --relative-urls --executable "python\pythonw.exe" --selftest-file "python\pythonw.exe" --selftest-file "python\Lib\site-packages\numpy\__init__.py" --selftest-file "python\Lib\site-packages\cv2\__init__.py" --selftest-file "python\Lib\site-packages\PIL\__init__.py" --selftest-file "app\uma_assistant\__main__.py" --selftest-file "app\uma_assistant\recognition\image_analysis.py" --selftest-file "resources\catalog\base-catalog.json" --selftest-file "resources\ocr\windows_ocr.ps1" --selftest-file "resources\ocr\convert_to_png.ps1" --selftest-file "resources\ocr\crop_image.ps1" --launch-executable "python\pythonw.exe" --launch-arg=-m --launch-arg uma_assistant --output-dir $Release
 if ($LASTEXITCODE) { throw "运行时清单构建失败" }
 
 Copy-Item -LiteralPath (Join-Path $NativeDir "uma-bootstrap.exe") -Destination (Join-Path $Release "UmaBootstrap.exe") -Force

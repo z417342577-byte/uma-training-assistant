@@ -45,6 +45,20 @@ class UmaPageClassifierTests(unittest.TestCase):
 
 
 class GamePageNavigatorTests(unittest.TestCase):
+    def test_visual_template_evidence_corrects_ocr_misclassification(self) -> None:
+        self.assertEqual(
+            GamePageNavigator.combine_page_evidence("support_menu", "support_card_list", 0.98),
+            "support_card_list",
+        )
+        self.assertEqual(
+            GamePageNavigator.combine_page_evidence("unknown", "profile", 0.80),
+            "profile",
+        )
+        self.assertEqual(
+            GamePageNavigator.combine_page_evidence("home", "support_menu", 0.60),
+            "home",
+        )
+
     def _navigator(self, pages: list[str], clicks: FakeNavigationExecutor):
         iterator = iter(pages)
         return GamePageNavigator(

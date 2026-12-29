@@ -89,6 +89,29 @@ class DiagnosticsAndReplayTests(unittest.TestCase):
         self.assertEqual(report["counts"], {"profile": 1, "support_card_detail": 1})
         self.assertTrue(output.is_file())
 
+    def test_offline_page_replay_uses_visual_template_evidence(self) -> None:
+        directory = self.root / "frames"
+        directory.mkdir()
+        self._png(directory / "navigation-001.png")
+
+        class FakeOcr:
+            def recognize(self, image_path, *, language="ja", crop=None, scale=1.0):
+                return OcrResult(language, 1881, 1058, [OcrLine("育成ウマ娘 一覧")])
+
+        class FakeMatcher:
+            def best_page(self, source):
+                return SimpleNamespace(page="support_card_list", score=0.98)
+
+        report = replay_page_classification(
+            directory,
+            ocr_engine=FakeOcr(),
+            template_matcher=FakeMatcher(),
+        )
+        frame = report["frames"][0]
+        self.assertEqual(frame["page"], "support_card_list")
+        self.assertEqual(frame["visual_page"], "support_card_list")
+        self.assertEqual(frame["visual_score"], 0.98)
+
     def test_offline_support_detail_replay_uses_saved_screenshots_without_game(self) -> None:
         directory = self.root / "details"
         directory.mkdir()

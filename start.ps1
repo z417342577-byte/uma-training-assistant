@@ -39,6 +39,56 @@ function Test-PythonRuntime {
     }
 }
 
+function Test-CoreImageDependencies {
+    param([string]$PythonPath)
+    if ([string]::IsNullOrWhiteSpace($PythonPath) -or -not (Test-Path -LiteralPath $PythonPath -PathType Leaf)) {
+        return $false
+    }
+    $probe = "import numpy, cv2, PIL; raise SystemExit(0)"
+    $oldErrorAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        & $PythonPath -c $probe
+        return ($LASTEXITCODE -eq 0)
+    }
+    catch {
+        return $false
+    }
+    finally {
+        $ErrorActionPreference = $oldErrorAction
+    }
+}
+
+function Install-CoreImageDependencies {
+    param([string]$BasePythonPath, [string]$TargetPythonPath)
+    $requirements = @(
+        "numpy>=1.26,<2; python_version < '3.13'",
+        "numpy>=2,<3; python_version >= '3.13'",
+        "opencv-python-headless>=4.11,<5",
+        "pillow>=10"
+    )
+    Write-Host "Installing core image dependencies into $TargetPythonPath"
+    $oldErrorAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        & $BasePythonPath -m pip --python $TargetPythonPath install @requirements
+        if ($LASTEXITCODE -eq 0) {
+            return
+        }
+        & $TargetPythonPath -m ensurepip --upgrade
+        if ($LASTEXITCODE -ne 0) {
+            throw "Unable to bootstrap pip in the project virtual environment"
+        }
+        & $TargetPythonPath -m pip install @requirements
+        if ($LASTEXITCODE -ne 0) {
+            throw "Core image dependency installation failed"
+        }
+    }
+    finally {
+        $ErrorActionPreference = $oldErrorAction
+    }
+}
+
 function Resolve-PythonExecutable {
     param([string]$Command, [string[]]$Prefix = @())
     $commandInfo = Get-Command $Command -ErrorAction SilentlyContinue
@@ -137,6 +187,14 @@ elseif ($basePython -ne $VenvPython) {
 
 if (-not (Test-PythonRuntime -PythonPath $Python)) {
     throw "The selected environment $Python cannot import tkinter and sqlite3. Run start.ps1 -Recreate after setting UMA_PYTHON to a complete Python 3.10+ installation."
+}
+
+$needsCoreDependencies = -not (Test-CoreImageDependencies -PythonPath $Python)
+if ($needsCoreDependencies -and -not $ShowEnvironment) {
+    Install-CoreImageDependencies -BasePythonPath $basePython -TargetPythonPath $Python
+    if (-not (Test-CoreImageDependencies -PythonPath $Python)) {
+        throw "Core image dependencies are unavailable. Run start.ps1 once with network access to install numpy, opencv-python-headless and pillow."
+    }
 }
 
 $env:PYTHONUTF8 = "1"

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from uma_assistant.devices.base import NormalizedPoint
+from uma_assistant.recognition.image_analysis import captured_to_bgr, crop_region, difference_hash
 from uma_assistant.recognition.uma_pages import classify_uma_page, compact_ocr_text, is_support_detail_text, normalize_ocr_marks
 from uma_assistant.runtime.screenshots import crop_rgb_png, save_bgra_png
 from uma_assistant.runtime.control import RunStopped
@@ -42,6 +43,7 @@ SUPPORT_FIRST_CARD_TARGET = NormalizedPoint(0.17, 0.165)
 SUPPORT_NEXT_ARROW_TARGET = NormalizedPoint(0.429, 0.201)
 SUPPORT_DETAIL_CLOSE_TARGET = NormalizedPoint(0.276, 0.923)
 SUPPORT_DETAIL_CROP = (0.115, 0.04, 0.36, 0.90)
+SUPPORT_DETAIL_ART_CROP = (0.14, 0.11, 0.105, 0.21)
 
 
 @dataclass(slots=True)
@@ -79,6 +81,7 @@ class VisionInventoryScanner:
         max_consecutive_failures: int = 3,
         event_log=None,
         control=None,
+        fingerprint_index=None,
     ) -> None:
         self.llm_client = llm_client
         self.max_screens = max(1, int(max_screens))
@@ -93,6 +96,7 @@ class VisionInventoryScanner:
         self.max_consecutive_failures = max(1, int(max_consecutive_failures))
         self.event_log = event_log
         self.control = control
+        self.fingerprint_index = fingerprint_index
 
     def _event(self, kind: str, message: str, **details) -> None:
         if self.event_log is not None:
@@ -421,6 +425,34 @@ class VisionInventoryScanner:
             SUPPORT_DETAIL_CROP,
         )
         ocr_hint, ocr_text = self._detail_ocr_context(screenshot)
+        try:
+            art_fingerprint = difference_hash(crop_region(captured_to_bgr(captured), SUPPORT_DETAIL_ART_CROP))
+        except Exception:
+            art_fingerprint = ""
+        fingerprint_hint = ""
+        matched_fingerprint_key = ""
+        matched_fingerprint_similarity = 0.0
+        if self.fingerprint_index is not None and art_fingerprint:
+            try:
+                matches = self.fingerprint_index.query_fingerprint(art_fingerprint, limit=1, min_similarity=0.9)
+            except Exception:
+                matches = []
+            if matches:
+                hit = matches[0]
+                matched_fingerprint_key = hit.key
+                matched_fingerprint_similarity = hit.similarity
+                metadata = hit.metadata or {}
+                parts = [
+                    str(metadata.get("display_name") or hit.label or "").strip(),
+                    str(metadata.get("rarity", "")).strip(),
+                    str(metadata.get("card_type", "")).strip(),
+                ]
+                detail = " / ".join(part for part in parts if part)
+                if detail:
+                    fingerprint_hint = (
+                        f"\n本地图标指纹库相似记录（仅作辅助，请以当前图片为准）：{detail}；"
+                        f"相似度 {hit.similarity:.2f}"
+                    )
         normalized_ocr = normalize_ocr_marks(ocr_text)
         ocr_is_detail = classify_uma_page(ocr_text) == "support_card_detail" or is_support_detail_text(normalized_ocr)
         last_error = "模型没有返回可用的支援卡对象"
@@ -432,6 +464,8 @@ class VisionInventoryScanner:
             detail_user_prompt = user_prompt + retry_note
             if ocr_hint:
                 detail_user_prompt += f"\nWindows OCR 辅助线索（可能有误，请与图像核对）：{ocr_hint}"
+            if fingerprint_hint:
+                detail_user_prompt += fingerprint_hint
             try:
                 data = self.llm_client.complete_json(
                     crop,
@@ -475,6 +509,8 @@ class VisionInventoryScanner:
                     time.sleep(min(0.6 * (attempt + 1), 2.0))
                 continue
             raw_card.setdefault("card_name", raw_card.get("display_name") or raw_card.get("name") or raw_card.get("title"))
+            if art_fingerprint:
+                raw_card["fingerprint"] = art_fingerprint
             entry = self._normalize_entry("support_cards", raw_card)
             if entry is None:
                 last_error = "详情页卡名缺失、过长或结构无效"
@@ -488,6 +524,11 @@ class VisionInventoryScanner:
                 if attempt + 1 < self.parse_attempts:
                     time.sleep(min(0.6 * (attempt + 1), 2.0))
                 continue
+            if matched_fingerprint_key:
+                entry.setdefault("metadata", {})["local_fingerprint_match"] = {
+                    "key": matched_fingerprint_key,
+                    "similarity": matched_fingerprint_similarity,
+                }
             return entry, True, "", screenshot
         return None, True, last_error, screenshot
 

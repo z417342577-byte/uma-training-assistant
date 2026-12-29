@@ -12,6 +12,7 @@ from uma_assistant.domain.models import (
     AssistantSettings,
     ExecutionTarget,
     MultiRoundTask,
+    OwnedSupportCard,
     StaminaItemRule,
     StaminaItemStock,
     StaminaRecoveryPreset,
@@ -52,6 +53,26 @@ class DataAndServiceTests(unittest.TestCase):
         self.assertEqual(loaded.reconnect_interval_seconds, 9)
         self.assertTrue(loaded.llm_scan_enabled)
         self.assertEqual(loaded.llm_model, "vision-model")
+
+    def test_library_fingerprints_are_exported_to_local_visual_index(self) -> None:
+        self.service.account_library.upsert_support_card(
+            OwnedSupportCard(
+                account_id=self.account_id,
+                card_id="support_1",
+                display_name="速度卡",
+                rarity="SSR",
+                card_type="速度",
+                level=50,
+                limit_break=4,
+                fingerprint="0123456789abcdef",
+            )
+        )
+        report = self.service.rebuild_library_fingerprint_index()
+        self.assertEqual(report["support_cards"], 1)
+        self.assertEqual(report["total"], 1)
+        self.assertTrue(self.paths.shared_icon_index_file.is_file())
+        index = self.service.visual_fingerprint_index()
+        self.assertEqual(index.entries["support:" + self.account_id + ":support_1"].label, "速度卡")
 
     def test_accounts_are_isolated_in_stamina_inventory(self) -> None:
         from uma_assistant.domain.models import StaminaItemStock

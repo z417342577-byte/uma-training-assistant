@@ -39,6 +39,19 @@ def build_parser() -> argparse.ArgumentParser:
     importer.add_argument("package")
     importer.add_argument("--confirm", action="store_true")
     catalog_sub.add_parser("status")
+    visual_index = sub.add_parser("visual-index", help="本地图标与卡面指纹索引")
+    visual_index_sub = visual_index.add_subparsers(dest="visual_index_command")
+    visual_index_sub.add_parser("status")
+    visual_rebuild = visual_index_sub.add_parser("rebuild")
+    visual_rebuild.add_argument("--account", default="")
+    visual_query = visual_index_sub.add_parser("query")
+    visual_query.add_argument("image")
+    visual_query.add_argument("--limit", type=int, default=5)
+    visual_query.add_argument("--min-similarity", type=float, default=0.0)
+    visual_build = visual_index_sub.add_parser("build")
+    visual_build.add_argument("manifest")
+    visual_build.add_argument("--output", default="")
+    visual_build.add_argument("--merge", action="store_true")
     return parser
 
 
@@ -53,12 +66,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     service = AppService()
     if args.command == "doctor":
+        from uma_assistant.recognition.image_analysis import image_dependency_versions
+
         _print_json(
             {
                 "app": APP_NAME,
                 "version": VERSION,
                 "python": sys.version,
                 "os": platform.platform(),
+                "image_dependencies": image_dependency_versions(),
                 "dashboard": service.dashboard(),
                 "backends": service.list_backends(),
             }
@@ -91,6 +107,54 @@ def main(argv: list[str] | None = None) -> int:
             _print_json(diff.as_dict())
         else:
             _print_json({"active": service.catalog.active_version(), "counts": service.catalog.counts(), "versions": service.catalog.versions()})
+        return 0
+    if args.command == "visual-index":
+        from uma_assistant.recognition.image_analysis import VisualFingerprintIndex
+
+        if args.visual_index_command == "rebuild":
+            _print_json(service.rebuild_library_fingerprint_index(args.account or None))
+            return 0
+        index = service.visual_fingerprint_index()
+        if args.visual_index_command == "query":
+            _print_json(index.query(args.image, limit=args.limit, min_similarity=args.min_similarity))
+            return 0
+        if args.visual_index_command == "build":
+            manifest_path = Path(args.manifest).resolve()
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if args.merge:
+                index = index
+            else:
+                index = VisualFingerprintIndex()
+            entries = manifest.get("entries", manifest) if isinstance(manifest, dict) else manifest
+            if isinstance(entries, dict):
+                rows = [(str(key), value) for key, value in entries.items()]
+            else:
+                rows = [(str(item["key"]), item) for item in entries]
+            added = 0
+            for key, value in rows:
+                if not isinstance(value, dict) or not value.get("image"):
+                    continue
+                image_path = Path(value["image"])
+                if not image_path.is_absolute():
+                    image_path = manifest_path.parent / image_path
+                index.add_image(
+                    key,
+                    image_path,
+                    label=str(value.get("label", "")),
+                    metadata=dict(value.get("metadata") or {}),
+                )
+                added += 1
+            output = Path(args.output).resolve() if args.output else service.paths.shared_icon_index_file
+            index.save(output)
+            _print_json({"added": added, "total": len(index.entries), "path": str(output)})
+            return 0
+        _print_json(
+            {
+                "path": str(service.paths.shared_icon_index_file),
+                "exists": service.paths.shared_icon_index_file.is_file(),
+                "entries": len(index.entries),
+            }
+        )
         return 0
     parser.print_help()
     return 2

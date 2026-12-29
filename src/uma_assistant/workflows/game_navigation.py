@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from uma_assistant.devices.base import NormalizedPoint
+from uma_assistant.recognition.image_analysis import UiTemplateMatcher
 from uma_assistant.recognition.uma_pages import classify_ocr_lines, compact_ocr_text
 from uma_assistant.runtime.screenshots import save_bgra_png
 
@@ -20,6 +21,8 @@ class ObservedPage:
     page: str
     text: str
     image_path: str
+    visual_page: str = ""
+    visual_score: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +52,8 @@ class GamePageNavigator:
         screenshots_dir: str | Path,
         *,
         ui_pack=None,
+        template_matcher: UiTemplateMatcher | None = None,
+        use_visual_templates: bool = True,
         event_log=None,
         settle_seconds: float = 0.9,
         observe_interval_seconds: float = 0.45,
@@ -64,6 +69,9 @@ class GamePageNavigator:
         self.ocr_engine = ocr_engine
         self.screenshots_dir = Path(screenshots_dir)
         self.ui_pack = ui_pack
+        self.template_matcher = template_matcher
+        if self.template_matcher is None and ui_pack is not None and use_visual_templates:
+            self.template_matcher = UiTemplateMatcher(ui_pack)
         self.event_log = event_log
         self.settle_seconds = max(0.0, float(settle_seconds))
         self.observe_interval_seconds = max(0.0, float(observe_interval_seconds))
@@ -74,6 +82,14 @@ class GamePageNavigator:
         self.sleep = sleep
         self.control = control
         self._capture_index = 0
+
+    @staticmethod
+    def combine_page_evidence(ocr_page: str, visual_page: str, visual_score: float) -> str:
+        if visual_page and visual_score >= 0.92:
+            return visual_page
+        if ocr_page != "unknown":
+            return ocr_page
+        return visual_page or "unknown"
 
     def observe(self) -> ObservedPage:
         if self.control is not None:
@@ -87,16 +103,37 @@ class GamePageNavigator:
             result = self.ocr_engine.recognize(path, language="ja")
             lines = [line.text for line in result.lines]
         except Exception:
-            observed = ObservedPage("unknown", "", str(path))
+            ocr_page = "unknown"
+            text = ""
         else:
+            ocr_page = classify_ocr_lines(lines)
             text = compact_ocr_text(lines)
-            observed = ObservedPage(classify_ocr_lines(lines), text, str(path))
+        visual_page = ""
+        visual_score = 0.0
+        if self.template_matcher is not None:
+            try:
+                visual = self.template_matcher.best_page(path)
+            except Exception:
+                visual = None
+            if visual is not None:
+                visual_page = visual.page
+                visual_score = float(visual.score)
+        observed = ObservedPage(
+            self.combine_page_evidence(ocr_page, visual_page, visual_score),
+            text,
+            str(path),
+            visual_page,
+            visual_score,
+        )
         if self.event_log is not None:
             self.event_log.write(
                 "navigation.observed",
                 "页面导航观察",
                 capture_index=self._capture_index,
                 page=observed.page,
+                ocr_page=ocr_page,
+                visual_page=visual_page,
+                visual_score=round(visual_score, 4),
                 image_path=observed.image_path,
                 ocr_excerpt=observed.text[:500],
             )

@@ -94,6 +94,10 @@ class AppPaths:
         return self.root / "shared" / "assets-pack"
 
     @property
+    def shared_icon_index_file(self) -> Path:
+        return self.root / "shared" / "icon-index" / "fingerprints.json"
+
+    @property
     def exports_dir(self) -> Path:
         return self.root / "exports"
 
@@ -106,6 +110,7 @@ class AppPaths:
             self.cache_dir,
             self.runtime_dir,
             self.shared_assets_dir,
+            self.shared_icon_index_file.parent,
             self.exports_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)

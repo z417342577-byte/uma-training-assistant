@@ -7,6 +7,7 @@ from pathlib import Path
 
 from uma_assistant.devices.base import CapturedViewport
 from uma_assistant.recognition.llm import LlmError
+from uma_assistant.recognition.image_analysis import VisualFingerprintIndex
 from uma_assistant.recognition.inventory_scanner import InventoryScanError, InventoryScanResult, VisionInventoryScanner
 from uma_assistant.recognition.windows_ocr import OcrLine, OcrResult
 from uma_assistant.runtime.paths import AppPaths
@@ -31,8 +32,10 @@ class FakeBackend:
 class FakeSequenceLlm:
     def __init__(self, responses) -> None:
         self.responses = list(responses)
+        self.calls = []
 
     def complete_json(self, image_path, *, system_prompt, user_prompt, **kwargs):
+        self.calls.append({"system_prompt": system_prompt, "user_prompt": user_prompt, **kwargs})
         response = self.responses.pop(0)
         if isinstance(response, Exception):
             raise response
@@ -136,6 +139,7 @@ class InventoryScannerTests(unittest.TestCase):
         )
         result = VisionInventoryScanner(llm, settle_seconds=0).scan("support_cards", "acc_1", backend, self.root / "screens")
         self.assertEqual(len(result.records), 2)
+        self.assertEqual(len(result.records[0]["fingerprint"]), 16)
         self.assertEqual(result.stopped_reason, "repeated_card_or_end")
         self.assertEqual(len(backend.taps), 4)
         self.assertAlmostEqual(backend.taps[0][0], 0.17)
@@ -210,6 +214,28 @@ class InventoryScannerTests(unittest.TestCase):
         self.assertEqual(result.stopped_reason, "repeated_card_or_end")
         self.assertTrue(any("第 1 次点击首卡" in warning for warning in result.warnings))
         self.assertEqual(len(backend.taps), 4)
+
+    def test_support_scan_uses_local_fingerprint_as_model_hint(self) -> None:
+        backend = FakeBackend()
+        card = {
+            "page_type": "support_card_detail",
+            "support_card": {"display_name": "[本地卡] チーム", "rarity": "SSR", "card_type": "速度"},
+        }
+        llm = FakeSequenceLlm([card, card])
+        fingerprint_index = VisualFingerprintIndex()
+        fingerprint_index.add_fingerprint(
+            "support:acc:known",
+            "0000000000000000",
+            label="本地速度卡",
+            metadata={"display_name": "[本地卡] チーム", "rarity": "SSR", "card_type": "速度"},
+        )
+        result = VisionInventoryScanner(
+            llm,
+            settle_seconds=0,
+            fingerprint_index=fingerprint_index,
+        ).scan("support_cards", "acc_1", backend, self.root / "screens")
+        self.assertIn("本地图标指纹库相似记录", llm.calls[0]["user_prompt"])
+        self.assertEqual(result.records[0]["metadata"]["local_fingerprint_match"]["key"], "support:acc:known")
 
     def test_confirmed_scan_result_imports_into_account_library(self) -> None:
         service = AppService(AppPaths(self.root / "app"), bundled_catalog_path=self.root / "missing.json")

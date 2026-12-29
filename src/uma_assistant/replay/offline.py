@@ -10,9 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from uma_assistant.recognition.inventory_scanner import SUPPORT_DETAIL_CROP, VisionInventoryScanner
+from uma_assistant.recognition.image_analysis import UiTemplateMatcher
 from uma_assistant.recognition.uma_pages import classify_ocr_lines, compact_ocr_text
 from uma_assistant.recognition.windows_ocr import WindowsOcrEngine
 from uma_assistant.runtime.screenshots import crop_rgb_png
+from uma_assistant.workflows.game_navigation import GamePageNavigator
 
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp"}
@@ -41,18 +43,52 @@ def replay_page_classification(
     directory: str | Path,
     *,
     ocr_engine=None,
+    ui_pack=None,
+    template_matcher=None,
     output_path: str | Path | None = None,
 ) -> dict[str, Any]:
     engine = ocr_engine or WindowsOcrEngine()
+    matcher = template_matcher or (UiTemplateMatcher(ui_pack) if ui_pack is not None else None)
     frames: list[dict[str, Any]] = []
     for image in _image_files(directory):
         try:
             result = engine.recognize(image, language="ja")
             text = compact_ocr_text(line.text for line in result.lines)
-            page = classify_ocr_lines(line.text for line in result.lines)
-            frames.append({"file": image.name, "page": page, "ocr_excerpt": text[:800], "error": ""})
+            ocr_page = classify_ocr_lines(line.text for line in result.lines)
+            visual_page = ""
+            visual_score = 0.0
+            if matcher is not None:
+                try:
+                    visual = matcher.best_page(image)
+                except Exception:
+                    visual = None
+                if visual is not None:
+                    visual_page = visual.page
+                    visual_score = float(visual.score)
+            page = GamePageNavigator.combine_page_evidence(ocr_page, visual_page, visual_score)
+            frames.append(
+                {
+                    "file": image.name,
+                    "page": page,
+                    "ocr_page": ocr_page,
+                    "visual_page": visual_page,
+                    "visual_score": round(visual_score, 4),
+                    "ocr_excerpt": text[:800],
+                    "error": "",
+                }
+            )
         except Exception as exc:
-            frames.append({"file": image.name, "page": "unknown", "ocr_excerpt": "", "error": str(exc)})
+            frames.append(
+                {
+                    "file": image.name,
+                    "page": "unknown",
+                    "ocr_page": "unknown",
+                    "visual_page": "",
+                    "visual_score": 0.0,
+                    "ocr_excerpt": "",
+                    "error": str(exc),
+                }
+            )
     report = {
         "schema": "uma.replay.pages.v1",
         "directory": str(Path(directory).resolve()),
