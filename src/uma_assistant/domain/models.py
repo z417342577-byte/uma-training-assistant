@@ -164,6 +164,9 @@ class AssistantSettings:
     llm_model: str = ""
     llm_api_key_env: str = "UMA_ASSISTANT_LLM_API_KEY"
     llm_timeout_seconds: int = 60
+    llm_use_library_scan: bool = True
+    llm_use_account_identify: bool = True
+    llm_use_error_analysis: bool = False
 
 
 @dataclass(slots=True)

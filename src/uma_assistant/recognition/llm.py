@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import tempfile
+from collections.abc import Callable
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -55,18 +56,69 @@ class VisionLlmClient:
         model: str,
         api_key_env: str = "UMA_ASSISTANT_LLM_API_KEY",
         timeout_seconds: int = 60,
+        api_key: str | None = None,
+        usage_callback: Callable[[dict[str, Any]], None] | None = None,
+        purpose: str = "scan",
+        provider: str = "openai_compatible",
     ) -> None:
         self.base_url = base_url.strip().rstrip("/")
         self.model = model.strip()
         self.api_key_env = api_key_env.strip() or "UMA_ASSISTANT_LLM_API_KEY"
         self.timeout_seconds = max(10, int(timeout_seconds))
+        self.api_key = api_key.strip() if api_key else ""
+        self.usage_callback = usage_callback
+        self.purpose = purpose
+        self.provider = provider
+
+    def _key(self) -> str:
+        api_key = self.api_key or os.environ.get(self.api_key_env, "").strip()
+        if not api_key:
+            raise LlmError(f"API Key 未设置；请在设置页保存或设置环境变量 {self.api_key_env}")
+        return api_key
+
+    def _record_usage(self, usage: dict[str, Any], *, success: bool = True, error: str = "") -> None:
+        if self.usage_callback is None:
+            return
+        try:
+            prompt = int(usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0)
+            completion = int(usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0)
+            total = int(usage.get("total_tokens", prompt + completion) or prompt + completion)
+            self.usage_callback(
+                {
+                    "provider": self.provider,
+                    "model": self.model,
+                    "purpose": self.purpose,
+                    "prompt_tokens": max(0, prompt),
+                    "completion_tokens": max(0, completion),
+                    "total_tokens": max(0, total),
+                    "success": success,
+                    "error": error,
+                }
+            )
+        except Exception:
+            pass
+
+    def test_connection(self) -> list[str]:
+        api_key = self._key()
+        if not self.base_url:
+            raise LlmError("模型地址未配置")
+        request = urllib.request.Request(
+            self.base_url + "/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
+                data = json.loads(response.read().decode("utf-8"))
+        except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
+            raise LlmError(f"模型连接测试失败：{exc}") from exc
+        models = data.get("data", data.get("models", [])) if isinstance(data, dict) else []
+        return [str(item.get("id", item)) for item in models if isinstance(item, dict) or isinstance(item, str)]
 
     def complete_json(self, image_path: str | Path, *, system_prompt: str, user_prompt: str) -> dict[str, Any]:
         if not self.base_url or not self.model:
             raise LlmError("视觉大模型地址或模型名未配置")
-        api_key = os.environ.get(self.api_key_env, "").strip()
-        if not api_key:
-            raise LlmError(f"环境变量 {self.api_key_env} 未设置")
+        api_key = self._key()
         payload = {
             "model": self.model,
             "temperature": 0,
@@ -91,7 +143,10 @@ class VisionLlmClient:
             with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
                 data = json.loads(response.read().decode("utf-8"))
         except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
+            self._record_usage({}, success=False, error=str(exc))
             raise LlmError(f"视觉大模型请求失败：{exc}") from exc
+        usage = data.get("usage", {}) if isinstance(data, dict) else {}
+        self._record_usage(usage if isinstance(usage, dict) else {}, success=True)
         try:
             content = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:

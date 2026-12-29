@@ -13,6 +13,7 @@ from uma_assistant.data.repositories import (
     AccountLibraryRepository,
     DeviceProfileRepository,
     FormationRepository,
+    LlmUsageRepository,
     RaceRepository,
     RunRepository,
     SettingsRepository,
@@ -35,6 +36,7 @@ from uma_assistant.domain.models import (
 from uma_assistant.runtime.event_log import EventLog
 from uma_assistant.runtime.paths import AppPaths
 from uma_assistant.runtime.resources import bundled_catalog_package
+from uma_assistant.runtime.secrets import DpapiSecretStore
 from uma_assistant.workflows.stamina import StaminaWorkflow
 
 
@@ -75,6 +77,8 @@ class AppService:
         self.account_library = AccountLibraryRepository(self.database)
         self.races = RaceRepository(self.database)
         self.formations = FormationRepository(self.database)
+        self.llm_usage = LlmUsageRepository(self.database)
+        self.secret_store = DpapiSecretStore(self.paths.root / "secrets")
         self.device_profiles = DeviceProfileRepository(self.database)
         self.tasks = TaskRepository(self.database)
         self.runs = RunRepository(self.database)
@@ -379,16 +383,39 @@ class AppService:
 
         settings = self.settings()
         interpreter = None
-        if settings.llm_scan_enabled:
+        if settings.llm_scan_enabled and settings.llm_use_account_identify:
             interpreter = VisionProfileInterpreter(
-                VisionLlmClient(
-                    base_url=settings.llm_base_url,
-                    model=settings.llm_model,
-                    api_key_env=settings.llm_api_key_env,
-                    timeout_seconds=settings.llm_timeout_seconds,
-                )
+                self.create_llm_client(purpose="account_identify")
             )
         return ProfileOcrReader(WindowsOcrEngine(), interpreter)
+
+    def save_llm_api_key(self, api_key: str) -> None:
+        self.secret_store.set("llm_api_key", api_key.strip())
+        self.event_log.write("llm.key_saved", "已保存或清除模型 API Key", saved=bool(api_key.strip()))
+
+    def llm_api_key(self) -> str:
+        try:
+            return self.secret_store.get("llm_api_key")
+        except Exception:
+            return ""
+
+    def create_llm_client(self, *, purpose: str = "scan"):
+        from uma_assistant.recognition.llm import VisionLlmClient
+
+        settings = self.settings()
+        return VisionLlmClient(
+            base_url=settings.llm_base_url,
+            model=settings.llm_model,
+            api_key_env=settings.llm_api_key_env,
+            timeout_seconds=settings.llm_timeout_seconds,
+            api_key=self.llm_api_key(),
+            usage_callback=lambda item: self.llm_usage.record(**item),
+            purpose=purpose,
+            provider=settings.llm_provider,
+        )
+
+    def test_llm_connection(self) -> list[str]:
+        return self.create_llm_client(purpose="connection_test").test_connection()
 
     def add_stamina_item(self, item: StaminaItemStock) -> None:
         self.stamina_inventory.upsert(item)
@@ -450,7 +477,7 @@ class AppService:
             errors.append("未选择启动设备")
         scanner = self.library_scanners.get(scan_type)
         if scanner is None:
-            if settings.llm_scan_enabled:
+            if settings.llm_scan_enabled and settings.llm_use_library_scan:
                 errors.append("该页面扫描导航适配器尚未标定；视觉大模型只负责低置信度页面解析，不能替代翻页、滚动和确认流程")
             else:
                 errors.append("该页面扫描适配器与识别模板尚未标定，且未启用视觉大模型辅助扫描")

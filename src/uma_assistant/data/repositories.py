@@ -629,3 +629,65 @@ class FormationRepository:
     def delete_inheritance(self, preset_id: str) -> None:
         with self.database.transaction() as connection:
             connection.execute("DELETE FROM inheritance_formations WHERE preset_id = ?", (preset_id,))
+
+
+class LlmUsageRepository:
+    def __init__(self, database: Database) -> None:
+        self.database = database
+
+    def record(
+        self,
+        *,
+        provider: str,
+        model: str,
+        purpose: str,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        total_tokens: int = 0,
+        success: bool = True,
+        error: str = "",
+        metadata: dict | None = None,
+    ) -> int:
+        prompt_tokens = max(0, int(prompt_tokens))
+        completion_tokens = max(0, int(completion_tokens))
+        total_tokens = max(0, int(total_tokens or prompt_tokens + completion_tokens))
+        with self.database.transaction() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO llm_usage(timestamp, provider, model, purpose, prompt_tokens, completion_tokens, total_tokens, success, error, metadata_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (_iso(), provider, model, purpose, prompt_tokens, completion_tokens, total_tokens, int(success), error, _json(metadata or {})),
+            )
+            return int(cursor.lastrowid)
+
+    def summary(self, now: datetime | None = None) -> dict:
+        now = now or utc_now()
+        today = now.date().isoformat()
+        month = now.strftime("%Y-%m")
+        with self.database.connection() as connection:
+            today_row = connection.execute(
+                "SELECT COUNT(*) AS calls, COALESCE(SUM(total_tokens),0) AS tokens FROM llm_usage WHERE substr(timestamp,1,10) = ?",
+                (today,),
+            ).fetchone()
+            month_row = connection.execute(
+                "SELECT COUNT(*) AS calls, COALESCE(SUM(total_tokens),0) AS tokens FROM llm_usage WHERE substr(timestamp,1,7) = ?",
+                (month,),
+            ).fetchone()
+            model_rows = connection.execute(
+                """
+                SELECT provider, model, COUNT(*) AS calls, COALESCE(SUM(total_tokens),0) AS tokens
+                FROM llm_usage WHERE substr(timestamp,1,7) = ?
+                GROUP BY provider, model ORDER BY tokens DESC, calls DESC
+                """,
+                (month,),
+            ).fetchall()
+            recent_rows = connection.execute(
+                "SELECT * FROM llm_usage ORDER BY usage_id DESC LIMIT 200"
+            ).fetchall()
+        return {
+            "today": {"calls": int(today_row["calls"]), "tokens": int(today_row["tokens"])},
+            "month": {"calls": int(month_row["calls"]), "tokens": int(month_row["tokens"])},
+            "by_model": [dict(row) for row in model_rows],
+            "recent": [dict(row) for row in recent_rows],
+        }

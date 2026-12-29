@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 import unittest
+import json
+import uuid
+import shutil
+from pathlib import Path
+from unittest.mock import patch
 
 from uma_assistant.recognition.llm import VisionLlmClient
 from uma_assistant.recognition.profile import ProfileOcrReader, ProfileReadResult, VisionProfileInterpreter
@@ -84,6 +89,44 @@ class VisionProfileTests(unittest.TestCase):
         client = VisionLlmClient(base_url="https://example.invalid/v1", model="vision-test", api_key_env="UMA_TEST_MISSING_KEY")
         with self.assertRaisesRegex(RuntimeError, "环境变量"):
             client.complete_json("profile.bmp", system_prompt="x", user_prompt="y")
+
+    def test_llm_usage_tokens_are_reported_to_callback(self) -> None:
+        root = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        root.mkdir(parents=True)
+        image = root / "screen.png"
+        image.write_bytes(b"not-a-real-png-but-sufficient-for-transport-test")
+        callbacks = []
+        response_data = {
+            "choices": [{"message": {"content": json.dumps({"page": "profile", "trainer_id": "123456789", "trainer_name": "テスト", "confidence": 0.9})}}],
+            "usage": {"prompt_tokens": 700, "completion_tokens": 80, "total_tokens": 780},
+        }
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return json.dumps(response_data).encode("utf-8")
+
+        try:
+            client = VisionLlmClient(
+                base_url="https://llm.example.invalid/v1",
+                model="vision-test",
+                api_key="test-key",
+                usage_callback=callbacks.append,
+                purpose="account_identify",
+                provider="test-provider",
+            )
+            with patch("urllib.request.urlopen", return_value=Response()):
+                result = client.complete_json(image, system_prompt="x", user_prompt="y")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+        self.assertEqual(result["trainer_id"], "123456789")
+        self.assertEqual(callbacks[0]["total_tokens"], 780)
+        self.assertEqual(callbacks[0]["purpose"], "account_identify")
 
 
 if __name__ == "__main__":

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import sys
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -51,19 +53,21 @@ class DesktopApp(tk.Tk):
         self.sidebar.pack_propagate(False)
         brand = tk.Frame(self.sidebar, bg=COLORS["sidebar"])
         brand.pack(fill="x", padx=22, pady=(26, 28))
-        tk.Label(brand, text="赛马娘", bg=COLORS["sidebar"], fg="#FFFFFF", font=("Microsoft YaHei UI", 18, "bold")).pack(anchor="w")
-        tk.Label(brand, text="育成助手", bg=COLORS["sidebar"], fg="#D7CEC5", font=("Microsoft YaHei UI", 11)).pack(anchor="w")
+        tk.Label(brand, text="赛马娘", bg=COLORS["sidebar"], fg=COLORS["text"], font=("Microsoft YaHei UI", 18, "bold")).pack(anchor="w")
+        tk.Label(brand, text="育成助手", bg=COLORS["sidebar"], fg=COLORS["muted"], font=("Microsoft YaHei UI", 11)).pack(anchor="w")
         self.nav_buttons: dict[str, tk.Button] = {}
         nav_items = [
-            ("home", "总览"),
-            ("tasks", "多轮任务"),
-            ("formations", "编成方案"),
-            ("devices", "设备连接"),
-            ("stamina", "体力道具"),
-            ("library", "资料库"),
-            ("runtime", "运行状态"),
-            ("logs", "运行与诊断"),
-            ("settings", "助手设置"),
+            ("home", "⌂  总览"),
+            ("tasks", "▷  多轮任务"),
+            ("formations", "▦  编成方案"),
+            ("devices", "◉  设备连接"),
+            ("stamina", "◇  体力道具"),
+            ("library", "▤  资料库"),
+            ("runtime", "◌  运行状态"),
+            ("usage", "◔  用量"),
+            ("storage", "▣  存储空间"),
+            ("logs", "≡  运行与诊断"),
+            ("settings", "⚙  助手设置"),
         ]
         for key, label in nav_items:
             button = tk.Button(
@@ -75,7 +79,7 @@ class DesktopApp(tk.Tk):
                 relief="flat",
                 borderwidth=0,
                 bg=COLORS["sidebar"],
-                fg="#EDE6DF",
+                fg=COLORS["text"],
                 activebackground=COLORS["sidebar_hover"],
                 activeforeground="white",
                 font=("Microsoft YaHei UI", 10),
@@ -85,7 +89,7 @@ class DesktopApp(tk.Tk):
             self.nav_buttons[key] = button
         footer = tk.Frame(self.sidebar, bg=COLORS["sidebar"])
         footer.pack(side="bottom", fill="x", padx=22, pady=20)
-        tk.Label(footer, text=f"v{VERSION} · 本地运行", bg=COLORS["sidebar"], fg="#A99E95", font=("Microsoft YaHei UI", 9)).pack(anchor="w")
+        tk.Label(footer, text=f"v{VERSION} · 本地运行", bg=COLORS["sidebar"], fg=COLORS["muted"], font=("Microsoft YaHei UI", 9)).pack(anchor="w")
         self.content = tk.Frame(self, bg=COLORS["background"])
         self.content.pack(side="left", fill="both", expand=True)
         self.pages: dict[str, tk.Frame] = {
@@ -96,13 +100,15 @@ class DesktopApp(tk.Tk):
             "stamina": StaminaPage(self.content, self),
             "library": LibraryPage(self.content, self),
             "runtime": RuntimePage(self.content, self),
+            "usage": UsagePage(self.content, self),
+            "storage": StoragePage(self.content, self),
             "logs": LogPage(self.content, self),
             "settings": SettingsPage(self.content, self),
         }
 
     def show_page(self, key: str) -> None:
         for name, button in self.nav_buttons.items():
-            button.configure(bg=COLORS["sidebar_active"] if name == key else COLORS["sidebar"], fg="white")
+            button.configure(bg=COLORS["sidebar_active"] if name == key else COLORS["sidebar"], fg="white" if name == key else COLORS["text"])
         for page in self.pages.values():
             page.pack_forget()
         page = self.pages[key]
@@ -1396,6 +1402,192 @@ class RuntimePage(BasePage):
             messagebox.showwarning("账号未确定", result.message, parent=self)
 
 
+class UsagePage(BasePage):
+    def __init__(self, parent, app):
+        super().__init__(parent, app)
+        self.header("用量", "统计本机视觉大模型调用的请求次数与 token 消耗。")
+        toolbar = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        toolbar.pack(fill="x")
+        ttk.Button(toolbar, text="刷新用量", style="Accent.TButton", command=self.refresh).pack(side="left", padx=12, pady=10)
+        ttk.Label(toolbar, text="API Key 与请求内容不会显示在用量页面", style="CardMuted.TLabel").pack(side="left", padx=10)
+        summary = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        summary.pack(fill="x", pady=(12, 10))
+        ttk.Label(summary, text="模型用量", style="Section.TLabel").pack(anchor="w", padx=18, pady=(14, 8))
+        self.today_label = ttk.Label(summary, text="", style="Card.TLabel", font=("Microsoft YaHei UI", 11))
+        self.today_label.pack(anchor="w", padx=18, pady=3)
+        self.month_label = ttk.Label(summary, text="", style="Card.TLabel", font=("Microsoft YaHei UI", 11))
+        self.month_label.pack(anchor="w", padx=18, pady=(3, 14))
+        ttk.Label(self, text="本月按模型", style="Section.TLabel").pack(anchor="w", pady=(4, 4))
+        self.model_tree = self._usage_tree([("provider", "服务商", 140), ("model", "模型", 240), ("calls", "次数", 90), ("tokens", "Token", 130)], height=5)
+        ttk.Label(self, text="最近调用", style="Section.TLabel").pack(anchor="w", pady=(10, 4))
+        self.recent_tree = self._usage_tree(
+            [("time", "时间", 170), ("purpose", "用途", 150), ("model", "模型", 190), ("prompt", "输入", 100), ("completion", "输出", 100), ("total", "合计", 110)],
+            height=12,
+        )
+
+    def _usage_tree(self, columns: list[tuple[str, str, int]], height: int) -> ttk.Treeview:
+        tree = ttk.Treeview(self, columns=[item[0] for item in columns], show="headings", height=height)
+        for key, label, width in columns:
+            tree.heading(key, text=label)
+            tree.column(key, width=width)
+        tree.pack(fill="x")
+        return tree
+
+    def refresh(self) -> None:
+        summary = self.service.llm_usage.summary()
+        today = summary["today"]
+        month = summary["month"]
+        self.today_label.configure(
+            text="今天：" + (f"{today['calls']} 次调用 · {today['tokens']:,} token" if today["calls"] else "没有调用模型")
+        )
+        self.month_label.configure(
+            text="本月：" + (f"{month['calls']} 次调用 · {month['tokens']:,} token" if month["calls"] else "没有调用模型")
+        )
+        self.model_tree.delete(*self.model_tree.get_children())
+        for row in summary["by_model"]:
+            self.model_tree.insert("", "end", values=(row["provider"], row["model"], row["calls"], f"{row['tokens']:,}"))
+        self.recent_tree.delete(*self.recent_tree.get_children())
+        for row in summary["recent"]:
+            self.recent_tree.insert(
+                "",
+                "end",
+                values=(
+                    row["timestamp"].replace("T", " ")[:19],
+                    row["purpose"],
+                    row["model"],
+                    row["prompt_tokens"],
+                    row["completion_tokens"],
+                    row["total_tokens"],
+                ),
+            )
+
+
+class StoragePage(BasePage):
+    COLORS = {
+        "screenshots": "#E46B4A",
+        "logs": "#D9A21B",
+        "cache": "#3E73C9",
+        "reports": "#D64B82",
+        "exports": "#2D9B6D",
+        "database": "#C9B8A8",
+    }
+
+    def __init__(self, parent, app):
+        super().__init__(parent, app)
+        self.header("存储空间", "查看本机数据占用并按类别安全清理；账号数据库不会在此处删除。")
+        top = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        top.pack(fill="x")
+        self.total_label = ttk.Label(top, text="一共占了 0 B", style="Section.TLabel")
+        self.total_label.pack(anchor="w", padx=18, pady=(14, 3))
+        self.path_label = ttk.Label(top, text="", style="CardMuted.TLabel")
+        self.path_label.pack(anchor="w", padx=18, pady=(0, 10))
+        self.bar_canvas = tk.Canvas(top, height=14, bg=COLORS["surface"], highlightthickness=0)
+        self.bar_canvas.pack(fill="x", padx=18, pady=(0, 8))
+        self.bar_canvas.bind("<Configure>", lambda _e: self._draw_bar())
+        ttk.Button(top, text="刷新", command=self.refresh).pack(anchor="e", padx=18, pady=(0, 12))
+        self.rows_frame = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        self.rows_frame.pack(fill="both", expand=True, pady=(12, 0))
+        self.size_labels: dict[str, ttk.Label] = {}
+        self.stats: dict[str, int] = {}
+        definitions = [
+            ("screenshots", "对局截图", "可清理；用于刷新画面和失败回顾"),
+            ("logs", "运行日志", "可清理；包含设备、识别和任务事件"),
+            ("cache", "缓存", "可清理；下次使用时自动重建"),
+            ("reports", "报告", "可清理；保存每轮结果与诊断摘要"),
+            ("exports", "导出", "可清理；用户主动导出的资料"),
+            ("database", "资料库和设置", "不删除；包含账号、任务、库存、目录和用量"),
+        ]
+        for key, title, note in definitions:
+            row = tk.Frame(self.rows_frame, bg=COLORS["surface"])
+            row.pack(fill="x", padx=16, pady=8)
+            tk.Label(row, text="●", bg=COLORS["surface"], fg=self.COLORS[key], font=("Microsoft YaHei UI", 13, "bold")).pack(side="left", padx=(0, 8))
+            text_frame = tk.Frame(row, bg=COLORS["surface"])
+            text_frame.pack(side="left", fill="x", expand=True)
+            ttk.Label(text_frame, text=title, style="Card.TLabel", font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w")
+            ttk.Label(text_frame, text=note, style="CardMuted.TLabel").pack(anchor="w")
+            size_label = ttk.Label(row, text="0 B", style="Card.TLabel", width=12, anchor="e")
+            size_label.pack(side="left", padx=10)
+            self.size_labels[key] = size_label
+            if key != "database":
+                ttk.Button(row, text="清理", command=lambda value=key: self._clear_category(value)).pack(side="left")
+
+    @staticmethod
+    def _format_size(value: int) -> str:
+        size = float(value)
+        for unit in ("B", "KB", "MB", "GB"):
+            if size < 1024 or unit == "GB":
+                return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+            size /= 1024
+        return f"{size:.1f} GB"
+
+    @staticmethod
+    def _directory_size(path: Path) -> int:
+        if not path.exists():
+            return 0
+        return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
+
+    def refresh(self) -> None:
+        paths = self.service.paths
+        database_size = sum(
+            file.stat().st_size
+            for file in (paths.database_file, Path(str(paths.database_file) + "-wal"), Path(str(paths.database_file) + "-shm"))
+            if file.is_file()
+        )
+        self.stats = {
+            "screenshots": self._directory_size(paths.screenshots_dir),
+            "logs": self._directory_size(paths.logs_dir),
+            "cache": self._directory_size(paths.cache_dir),
+            "reports": self._directory_size(paths.reports_dir),
+            "exports": self._directory_size(paths.exports_dir),
+            "database": database_size,
+        }
+        total = sum(self.stats.values())
+        self.total_label.configure(text=f"一共占了 {self._format_size(total)}")
+        self.path_label.configure(text=f"放在 {paths.root}")
+        for key, value in self.stats.items():
+            self.size_labels[key].configure(text=self._format_size(value))
+        self._draw_bar()
+
+    def _draw_bar(self) -> None:
+        self.bar_canvas.delete("all")
+        width = max(10, self.bar_canvas.winfo_width())
+        total = sum(self.stats.values())
+        x = 0.0
+        if total <= 0:
+            self.bar_canvas.create_rectangle(0, 2, width, 12, fill="#EEE4D9", outline="")
+            return
+        for key, value in self.stats.items():
+            if value <= 0:
+                continue
+            segment = max(1.0, width * value / total)
+            self.bar_canvas.create_rectangle(x, 2, min(width, x + segment), 12, fill=self.COLORS[key], outline="")
+            x += segment
+
+    def _clear_category(self, key: str) -> None:
+        mapping = {
+            "screenshots": self.service.paths.screenshots_dir,
+            "logs": self.service.paths.logs_dir,
+            "cache": self.service.paths.cache_dir,
+            "reports": self.service.paths.reports_dir,
+            "exports": self.service.paths.exports_dir,
+        }
+        target = mapping[key].resolve()
+        root = self.service.paths.root.resolve()
+        if target == root or root not in target.parents:
+            messagebox.showerror("拒绝清理", f"目标不在数据目录内：{target}", parent=self)
+            return
+        if not messagebox.askyesno("清理数据", f"确定清理“{key}”目录中的全部文件吗？", parent=self):
+            return
+        target.mkdir(parents=True, exist_ok=True)
+        for child in list(target.iterdir()):
+            if child.is_dir():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                child.unlink(missing_ok=True)
+        self.service.event_log.write("storage.cleared", "已清理存储类别", category=key, path=str(target))
+        self.refresh()
+
+
 class LogPage(BasePage):
     def __init__(self, parent, app):
         super().__init__(parent, app)
@@ -1435,37 +1627,150 @@ class LogPage(BasePage):
 
 
 class SettingsPage(BasePage):
+    PROVIDERS = [
+        ("DeepSeek", "deepseek", "https://api.deepseek.com"),
+        ("Kimi", "kimi", "https://api.moonshot.cn/v1"),
+        ("智谱 GLM", "zhipu", "https://open.bigmodel.cn/api/paas/v4"),
+        ("OpenAI", "openai", "https://api.openai.com/v1"),
+        ("OpenRouter", "openrouter", "https://openrouter.ai/api/v1"),
+        ("自定义（OpenAI 兼容）", "openai_compatible", ""),
+    ]
+
     def __init__(self, parent, app):
         super().__init__(parent, app)
-        self.header("助手设置", "启动沿用设置与每个任务自己的平台、设备快照相互独立。")
-        panel = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
-        panel.pack(fill="x")
-        self.vars = {key: tk.StringVar() for key in ("backend", "device", "interval", "wait", "shots", "logs", "llm_base_url", "llm_model", "llm_api_key_env", "llm_timeout")}
+        self.header("设置", "参考初星助手分为常规与运行、AI 模型、游戏与账号、运行环境。")
+        self.vars = {
+            key: tk.StringVar()
+            for key in (
+                "backend", "device", "interval", "wait", "shots", "logs",
+                "llm_base_url", "llm_model", "llm_api_key_env", "llm_timeout", "api_key_input",
+            )
+        }
         self.auto_reconnect = tk.BooleanVar(value=True)
         self.llm_scan_enabled = tk.BooleanVar(value=False)
+        self.llm_use_library_scan = tk.BooleanVar(value=True)
+        self.llm_use_account_identify = tk.BooleanVar(value=True)
+        self.llm_use_error_analysis = tk.BooleanVar(value=False)
+        self.provider_id = "openai_compatible"
+        self.provider_buttons: dict[str, tk.Button] = {}
+        self.backend_lookup: dict[str, dict] = {}
         self.backend_map: dict[str, str] = {}
-        rows = [("default_backend", "启动沿用平台", "backend"), ("default_device", "启动沿用设备", "device"), ("interval", "重连间隔（秒）", "interval"), ("wait", "最长等待（秒）", "wait"), ("shots", "截图保留天数", "shots"), ("logs", "日志保留天数", "logs")]
-        for row, (_, label, key) in enumerate(rows):
-            ttk.Label(panel, text=label, style="Card.TLabel").grid(row=row, column=0, sticky="w", padx=18, pady=9)
-            if key == "backend":
-                self.backend_combo = ttk.Combobox(panel, textvariable=self.vars[key], state="readonly", width=46)
-                self.backend_combo.grid(row=row, column=1, sticky="w", padx=18, pady=9)
-                self.backend_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_devices())
-            elif key == "device":
-                self.device_combo = ttk.Combobox(panel, textvariable=self.vars[key], state="readonly", width=46)
-                self.device_combo.grid(row=row, column=1, sticky="w", padx=18, pady=9)
-            else:
-                ttk.Entry(panel, textvariable=self.vars[key], width=48).grid(row=row, column=1, sticky="w", padx=18, pady=9)
-        ttk.Checkbutton(panel, text="断线后自动重连", variable=self.auto_reconnect).grid(row=6, column=1, sticky="w", padx=18, pady=8)
-        ttk.Label(panel, text="资料库扫描视觉大模型（API Key 只从环境变量读取）", style="Section.TLabel").grid(row=7, column=0, columnspan=2, sticky="w", padx=18, pady=(14, 4))
-        llm_rows = [("OpenAI 兼容地址", "llm_base_url"), ("视觉模型名称", "llm_model"), ("API Key 环境变量名", "llm_api_key_env"), ("超时秒数", "llm_timeout")]
-        for offset, (label, key) in enumerate(llm_rows, start=8):
-            ttk.Label(panel, text=label, style="Card.TLabel").grid(row=offset, column=0, sticky="w", padx=18, pady=6)
-            ttk.Entry(panel, textvariable=self.vars[key], width=48).grid(row=offset, column=1, sticky="w", padx=18, pady=6)
-        ttk.Checkbutton(panel, text="启用视觉大模型辅助扫描与低置信度解析", variable=self.llm_scan_enabled).grid(row=12, column=1, sticky="w", padx=18, pady=8)
-        ttk.Button(panel, text="保存设置", style="Accent.TButton", command=self._save).grid(row=13, column=1, sticky="w", padx=18, pady=(8, 18))
+        self.notebook = ttk.Notebook(self)
+        self.notebook.pack(fill="both", expand=True, pady=(0, 10))
+        self.tab_general = tk.Frame(self.notebook, bg=COLORS["background"])
+        self.tab_ai = tk.Frame(self.notebook, bg=COLORS["background"])
+        self.tab_game = tk.Frame(self.notebook, bg=COLORS["background"])
+        self.tab_runtime = tk.Frame(self.notebook, bg=COLORS["background"])
+        self.notebook.add(self.tab_general, text="常规与运行")
+        self.notebook.add(self.tab_ai, text="AI 模型")
+        self.notebook.add(self.tab_game, text="游戏与账号")
+        self.notebook.add(self.tab_runtime, text="运行环境")
+        self._build_general_tab()
+        self._build_ai_tab()
+        self._build_game_tab()
+        self._build_runtime_tab()
         self.status = ttk.Label(self, text="", style="Muted.TLabel")
-        self.status.pack(anchor="w", pady=14)
+        self.status.pack(anchor="w")
+
+    @staticmethod
+    def _card(parent) -> tk.Frame:
+        card = tk.Frame(parent, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        card.pack(fill="x")
+        return card
+
+    def _build_general_tab(self) -> None:
+        card = self._card(self.tab_general)
+        ttk.Label(card, text="运行与保留策略", style="Section.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", padx=18, pady=(16, 8))
+        for row, (label, key) in enumerate([("重连间隔（秒）", "interval"), ("单次最长等待（秒）", "wait"), ("截图保留天数", "shots"), ("日志保留天数", "logs")], start=1):
+            ttk.Label(card, text=label, style="Card.TLabel").grid(row=row, column=0, sticky="w", padx=18, pady=7)
+            ttk.Entry(card, textvariable=self.vars[key], width=34).grid(row=row, column=1, sticky="w", padx=18, pady=7)
+        ttk.Label(card, text="保留策略用于后续自动清理；当前可在存储空间页手动清理分类目录。", style="CardMuted.TLabel").grid(row=5, column=0, columnspan=2, sticky="w", padx=18, pady=(4, 12))
+        ttk.Button(card, text="保存常规设置", style="Accent.TButton", command=lambda: self._save_settings("general")).grid(row=6, column=1, sticky="w", padx=18, pady=(0, 16))
+
+    def _build_ai_tab(self) -> None:
+        card = self._card(self.tab_ai)
+        card.pack_configure(fill="both", expand=True)
+        ttk.Label(card, text="AI 模型", style="Section.TLabel").pack(anchor="w", padx=18, pady=(16, 4))
+        ttk.Label(card, text="用于资料库扫描和低置信度页面解析；所选模型必须支持图像输入。", style="CardMuted.TLabel").pack(anchor="w", padx=18, pady=(0, 12))
+        ttk.Label(card, text="服务商", style="Card.TLabel").pack(anchor="w", padx=18, pady=(0, 5))
+        provider_row = tk.Frame(card, bg=COLORS["surface"])
+        provider_row.pack(fill="x", padx=18, pady=(0, 12))
+        for label, provider_id, _base_url in self.PROVIDERS:
+            button = tk.Button(provider_row, text=label, relief="flat", padx=12, pady=6, bg="#F4EAE0", fg=COLORS["text"], activebackground=COLORS["surface_alt"], command=lambda value=provider_id: self._select_provider(value))
+            button.pack(side="left", padx=(0, 7))
+            self.provider_buttons[provider_id] = button
+        ttk.Label(card, text="模型", style="Card.TLabel").pack(anchor="w", padx=18, pady=(0, 5))
+        model_row = tk.Frame(card, bg=COLORS["surface"])
+        model_row.pack(fill="x", padx=18, pady=(0, 12))
+        ttk.Entry(model_row, textvariable=self.vars["llm_model"], width=54).pack(side="left", fill="x", expand=True)
+        ttk.Button(model_row, text="获取列表", command=self._fetch_model_list).pack(side="left", padx=(8, 0))
+        ttk.Label(card, text="API Key", style="Card.TLabel").pack(anchor="w", padx=18, pady=(0, 5))
+        key_row = tk.Frame(card, bg=COLORS["surface"])
+        key_row.pack(fill="x", padx=18, pady=(0, 5))
+        ttk.Entry(key_row, textvariable=self.vars["api_key_input"], show="●", width=54).pack(side="left", fill="x", expand=True)
+        self.key_state_label = ttk.Label(card, text="未保存", style="CardMuted.TLabel")
+        self.key_state_label.pack(anchor="w", padx=18, pady=(0, 8))
+        ttk.Label(card, text="API Key 使用 Windows DPAPI 仅保存在本机，不写入日志或上传服务器；留空保存时保留原 Key。", style="CardMuted.TLabel", wraplength=850, justify="left").pack(anchor="w", padx=18, pady=(0, 10))
+        base_row = tk.Frame(card, bg=COLORS["surface"])
+        base_row.pack(fill="x", padx=18, pady=5)
+        ttk.Label(base_row, text="兼容地址", style="Card.TLabel", width=14).pack(side="left")
+        ttk.Entry(base_row, textvariable=self.vars["llm_base_url"], width=58).pack(side="left", fill="x", expand=True)
+        env_row = tk.Frame(card, bg=COLORS["surface"])
+        env_row.pack(fill="x", padx=18, pady=5)
+        ttk.Label(env_row, text="备用环境变量", style="Card.TLabel", width=14).pack(side="left")
+        ttk.Entry(env_row, textvariable=self.vars["llm_api_key_env"], width=30).pack(side="left")
+        ttk.Label(env_row, text="超时秒数", style="Card.TLabel").pack(side="left", padx=(18, 8))
+        ttk.Entry(env_row, textvariable=self.vars["llm_timeout"], width=8).pack(side="left")
+        ttk.Label(card, text="AI 用在", style="Section.TLabel").pack(anchor="w", padx=18, pady=(14, 6))
+        checks = [
+            ("启用视觉大模型辅助扫描", self.llm_scan_enabled),
+            ("资料库与库存扫描", self.llm_use_library_scan),
+            ("账号资料页识别", self.llm_use_account_identify),
+            ("出错分析附截图（预留）", self.llm_use_error_analysis),
+        ]
+        for text, variable in checks:
+            ttk.Checkbutton(card, text=text, variable=variable).pack(anchor="w", padx=18, pady=3)
+        actions = tk.Frame(card, bg=COLORS["surface"])
+        actions.pack(fill="x", padx=18, pady=(14, 18))
+        ttk.Button(actions, text="保存 AI 设置", style="Accent.TButton", command=lambda: self._save_settings("ai")).pack(side="left")
+        ttk.Button(actions, text="测试连接", command=self._test_llm_connection).pack(side="left", padx=8)
+        ttk.Button(actions, text="清除 API Key", style="Danger.TButton", command=self._clear_api_key).pack(side="left")
+
+    def _build_game_tab(self) -> None:
+        card = self._card(self.tab_game)
+        ttk.Label(card, text="启动沿用平台与设备", style="Section.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", padx=18, pady=(16, 8))
+        ttk.Label(card, text="育成平台", style="Card.TLabel").grid(row=1, column=0, sticky="w", padx=18, pady=7)
+        self.backend_combo = ttk.Combobox(card, textvariable=self.vars["backend"], state="readonly", width=46)
+        self.backend_combo.grid(row=1, column=1, sticky="w", padx=18, pady=7)
+        self.backend_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_devices())
+        ttk.Label(card, text="启动设备", style="Card.TLabel").grid(row=2, column=0, sticky="w", padx=18, pady=7)
+        self.device_combo = ttk.Combobox(card, textvariable=self.vars["device"], state="readonly", width=46)
+        self.device_combo.grid(row=2, column=1, sticky="w", padx=18, pady=7)
+        ttk.Checkbutton(card, text="断线后自动重连", variable=self.auto_reconnect).grid(row=3, column=1, sticky="w", padx=18, pady=8)
+        ttk.Label(card, text="设备搜索、能力、视口预览与连接测试可在“设备连接”页完成。", style="CardMuted.TLabel").grid(row=4, column=0, columnspan=2, sticky="w", padx=18, pady=(4, 10))
+        actions = tk.Frame(card, bg=COLORS["surface"])
+        actions.grid(row=5, column=1, sticky="w", padx=18, pady=(0, 16))
+        ttk.Button(actions, text="保存游戏设置", style="Accent.TButton", command=lambda: self._save_settings("game")).pack(side="left")
+        ttk.Button(actions, text="检测连接", command=self._test_game_connection).pack(side="left", padx=8)
+        ttk.Button(actions, text="打开设备连接页", command=lambda: self.app.show_page("devices")).pack(side="left")
+
+    def _build_runtime_tab(self) -> None:
+        card = self._card(self.tab_runtime)
+        ttk.Label(card, text="版本与更新", style="Section.TLabel").pack(anchor="w", padx=18, pady=(16, 8))
+        self.runtime_lines = tk.Label(card, text="", bg=COLORS["surface"], fg=COLORS["text"], justify="left", anchor="w", font=("Microsoft YaHei UI", 10))
+        self.runtime_lines.pack(fill="x", padx=18, pady=(0, 12))
+        ttk.Button(card, text="刷新运行环境", command=self._refresh_runtime_info).pack(anchor="w", padx=18, pady=4)
+        ttk.Button(card, text="打开数据目录", command=self._open_data_dir).pack(anchor="w", padx=18, pady=4)
+        ttk.Button(card, text="恢复运行时升级", command=self._recover_runtime).pack(anchor="w", padx=18, pady=(4, 18))
+
+    def _select_provider(self, provider_id: str) -> None:
+        self.provider_id = provider_id
+        for key, (label, value, base_url) in zip(self.provider_buttons, self.PROVIDERS):
+            button = self.provider_buttons[key]
+            selected = key == provider_id
+            button.configure(bg=COLORS["accent"] if selected else "#F4EAE0", fg="white" if selected else COLORS["text"])
+            if selected and base_url:
+                self.vars["llm_base_url"].set(base_url)
 
     def refresh(self) -> None:
         backends = self.service.list_backends()
@@ -1476,19 +1781,25 @@ class SettingsPage(BasePage):
         }
         self.backend_combo.configure(values=list(self.backend_map))
         settings = self.service.settings()
-        label = next((text for text, value in self.backend_map.items() if value == settings.startup_backend_id), "")
-        self.vars["backend"].set(label)
+        self.vars["backend"].set(next((text for text, value in self.backend_map.items() if value == settings.startup_backend_id), ""))
         self.vars["interval"].set(str(settings.reconnect_interval_seconds))
         self.vars["wait"].set(str(settings.max_wait_seconds))
         self.vars["shots"].set(str(settings.screenshot_retention_days))
         self.vars["logs"].set(str(settings.log_retention_days))
-        self.vars["llm_base_url"].set(settings.llm_base_url)
         self.vars["llm_model"].set(settings.llm_model)
+        self.vars["llm_base_url"].set(settings.llm_base_url)
         self.vars["llm_api_key_env"].set(settings.llm_api_key_env)
         self.vars["llm_timeout"].set(str(settings.llm_timeout_seconds))
+        self.vars["api_key_input"].set("")
         self.auto_reconnect.set(settings.auto_reconnect)
         self.llm_scan_enabled.set(settings.llm_scan_enabled)
+        self.llm_use_library_scan.set(settings.llm_use_library_scan)
+        self.llm_use_account_identify.set(settings.llm_use_account_identify)
+        self.llm_use_error_analysis.set(settings.llm_use_error_analysis)
+        self._select_provider(settings.llm_provider or "openai_compatible")
+        self.key_state_label.configure(text="已保存本机 DPAPI 凭据；输入新值可覆盖" if self.service.llm_api_key() else "未保存")
         self._refresh_devices(selected_id=settings.startup_device_id)
+        self._refresh_runtime_info()
 
     def _refresh_devices(self, selected_id: str = "") -> None:
         backend_id = self.backend_map.get(self.vars["backend"].get(), "")
@@ -1498,32 +1809,104 @@ class SettingsPage(BasePage):
         found = next((label for label, item in self.profile_map.items() if item.device_id == selected_id), "")
         self.vars["device"].set(found or next(iter(self.profile_map), "（尚未添加设备）"))
 
-    def _save(self) -> None:
-        backend_id = self.backend_map.get(self.vars["backend"].get(), "")
-        profile = self.profile_map.get(self.vars["device"].get()) if hasattr(self, "profile_map") else None
-        if profile is None and backend_id and self.backend_lookup[backend_id]["backend_status"] == "available":
-            messagebox.showwarning("没有启动设备", "请先在“设备连接”页选择并保存一台启动设备。", parent=self)
-            return
+    def _save_settings(self, section: str, show_message: bool = True) -> None:
         settings = self.service.settings()
-        settings.startup_backend_id = backend_id
-        settings.startup_device_id = profile.device_id if profile else ""
-        settings.auto_reconnect = bool(self.auto_reconnect.get())
-        settings.reconnect_interval_seconds = max(1, int(self.vars["interval"].get() or "5"))
-        settings.max_wait_seconds = max(5, int(self.vars["wait"].get() or "60"))
-        settings.screenshot_retention_days = max(1, int(self.vars["shots"].get() or "7"))
-        settings.log_retention_days = max(1, int(self.vars["logs"].get() or "7"))
-        settings.llm_scan_enabled = bool(self.llm_scan_enabled.get())
-        settings.llm_base_url = self.vars["llm_base_url"].get().strip()
-        settings.llm_model = self.vars["llm_model"].get().strip()
-        settings.llm_api_key_env = self.vars["llm_api_key_env"].get().strip() or "UMA_ASSISTANT_LLM_API_KEY"
-        settings.llm_timeout_seconds = max(10, int(self.vars["llm_timeout"].get() or "60"))
         try:
+            if section in {"general", "ai", "game"}:
+                settings.reconnect_interval_seconds = max(1, int(self.vars["interval"].get() or "5"))
+                settings.max_wait_seconds = max(5, int(self.vars["wait"].get() or "60"))
+                settings.screenshot_retention_days = max(1, int(self.vars["shots"].get() or "7"))
+                settings.log_retention_days = max(1, int(self.vars["logs"].get() or "7"))
+            if section in {"ai", "game"}:
+                settings.llm_scan_enabled = bool(self.llm_scan_enabled.get())
+                settings.llm_use_library_scan = bool(self.llm_use_library_scan.get())
+                settings.llm_use_account_identify = bool(self.llm_use_account_identify.get())
+                settings.llm_use_error_analysis = bool(self.llm_use_error_analysis.get())
+                settings.llm_provider = self.provider_id
+                settings.llm_base_url = self.vars["llm_base_url"].get().strip()
+                settings.llm_model = self.vars["llm_model"].get().strip()
+                settings.llm_api_key_env = self.vars["llm_api_key_env"].get().strip() or "UMA_ASSISTANT_LLM_API_KEY"
+                settings.llm_timeout_seconds = max(10, int(self.vars["llm_timeout"].get() or "60"))
+            if section in {"game", "ai"}:
+                backend_id = self.backend_map.get(self.vars["backend"].get(), "")
+                profile = self.profile_map.get(self.vars["device"].get()) if hasattr(self, "profile_map") else None
+                if profile is None and backend_id and self.backend_lookup[backend_id]["backend_status"] == "available" and section == "game":
+                    raise ValueError("请先在设备连接页选择并保存一台启动设备")
+                settings.startup_backend_id = backend_id
+                settings.startup_device_id = profile.device_id if profile else ""
+                settings.auto_reconnect = bool(self.auto_reconnect.get())
             self.service.save_settings(settings)
+            new_key = self.vars["api_key_input"].get().strip()
+            if section in {"ai", "game"} and new_key:
+                self.service.save_llm_api_key(new_key)
+                self.vars["api_key_input"].set("")
+                self.key_state_label.configure(text="已保存本机 DPAPI 凭据；输入新值可覆盖")
         except Exception as exc:
             messagebox.showerror("保存失败", str(exc), parent=self)
             return
         self.status.configure(text="设置已保存。")
-        messagebox.showinfo("设置已保存", "助手启动沿用设置已更新。", parent=self)
+        if show_message:
+            messagebox.showinfo("设置已保存", "当前页签设置已保存。", parent=self)
+
+    def _clear_api_key(self) -> None:
+        self.service.save_llm_api_key("")
+        self.vars["api_key_input"].set("")
+        self.key_state_label.configure(text="未保存")
+        messagebox.showinfo("已清除", "本机保存的 API Key 已清除。", parent=self)
+
+    def _test_llm_connection(self) -> None:
+        self._save_settings("ai", show_message=False)
+        try:
+            models = self.service.test_llm_connection()
+        except Exception as exc:
+            messagebox.showerror("连接失败", str(exc), parent=self)
+            return
+        preview = "\n".join(models[:20]) if models else "连接成功，但接口未返回模型列表。"
+        messagebox.showinfo("连接成功", preview, parent=self)
+
+    def _fetch_model_list(self) -> None:
+        self._test_llm_connection()
+
+    def _test_game_connection(self) -> None:
+        backend_id = self.backend_map.get(self.vars["backend"].get(), "")
+        profile = self.profile_map.get(self.vars["device"].get()) if hasattr(self, "profile_map") else None
+        if not backend_id or profile is None:
+            messagebox.showwarning("没有设备", "请选择已保存的启动设备。", parent=self)
+            return
+        result = self.service.test_device(backend_id, profile.device_id)
+        if result.ok:
+            messagebox.showinfo("连接成功", f"视口：{result.details.get('viewport')}\n格式：{result.details.get('capture_format')}", parent=self)
+        else:
+            messagebox.showerror("连接失败", "\n".join(result.errors), parent=self)
+
+    def _refresh_runtime_info(self) -> None:
+        from uma_assistant.recognition.windows_ocr import WindowsOcrEngine
+
+        settings = self.service.settings()
+        dashboard = self.service.dashboard()
+        lines = [
+            f"应用版本：{VERSION} · Python {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+            f"数据目录：{self.service.paths.root}",
+            f"Windows 日文 OCR：{'可用' if WindowsOcrEngine().available() else '不可用'}",
+            f"当前目录版本：{dashboard['catalog_version'] or '未导入'}",
+            f"设备后端：{settings.startup_backend_id or '未配置'} / {settings.startup_device_id or '未选择设备'}",
+            "应用更新：当前为本地源码/便携构建，正式发布后从 GitHub Releases 检查。",
+        ]
+        self.runtime_lines.configure(text="\n".join(lines))
+
+    def _open_data_dir(self) -> None:
+        try:
+            os.startfile(self.service.paths.root)
+        except Exception as exc:
+            messagebox.showerror("打开失败", str(exc), parent=self)
+
+    def _recover_runtime(self) -> None:
+        from uma_assistant.runtime.upgrade import RuntimeManager
+
+        result = RuntimeManager(self.service.paths.runtime_dir).recover()
+        self.service.event_log.write("runtime.recovery", "已执行运行时中断恢复", result=result)
+        messagebox.showinfo("恢复完成", f"运行时状态：{result}", parent=self)
+        self._refresh_runtime_info()
 
 
 def run_desktop(service: AppService | None = None) -> None:
