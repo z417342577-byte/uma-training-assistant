@@ -533,6 +533,7 @@ class AppService:
 
     def run_inventory_scan(self, scan_type: str, account_id: str, *, max_screens: int = 30):
         from uma_assistant.recognition.inventory_scanner import InventoryScanError, VisionInventoryScanner
+        from uma_assistant.recognition.windows_ocr import WindowsOcrEngine
 
         if scan_type not in {"support_cards", "characters", "hall_of_fame"}:
             raise ValueError(f"不支持的库存扫描类型：{scan_type}")
@@ -548,7 +549,13 @@ class AppService:
         backend = self.registry.get(settings.startup_backend_id)
         backend.connect(settings.startup_device_id)
         client = self.create_llm_client(purpose=f"library_scan_{scan_type}")
-        scanner = VisionInventoryScanner(client, max_screens=max_screens, model_name=settings.llm_model)
+        effective_max_screens = 600 if scan_type == "support_cards" else max_screens
+        scanner = VisionInventoryScanner(
+            client,
+            max_screens=effective_max_screens,
+            model_name=settings.llm_model,
+            ocr_engine=WindowsOcrEngine(),
+        )
         self.event_log.write("inventory_scan.started", "库存只读扫描开始", scan_type=scan_type, account_id=account_id)
         result = scanner.scan(scan_type, account_id, backend, self.paths.screenshots_dir)
         self.event_log.write(
@@ -559,6 +566,7 @@ class AppService:
             screens=result.screens,
             records=len(result.records),
             stopped_reason=result.stopped_reason,
+            warnings=result.warnings[:10],
         )
         return result
 

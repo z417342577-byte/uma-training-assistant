@@ -115,7 +115,14 @@ class VisionLlmClient:
         models = data.get("data", data.get("models", [])) if isinstance(data, dict) else []
         return [str(item.get("id", item)) for item in models if isinstance(item, dict) or isinstance(item, str)]
 
-    def complete_json(self, image_path: str | Path, *, system_prompt: str, user_prompt: str) -> dict[str, Any]:
+    def complete_json(
+        self,
+        image_path: str | Path,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int | None = None,
+    ) -> dict[str, Any]:
         if not self.base_url or not self.model:
             raise LlmError("视觉大模型地址或模型名未配置")
         api_key = self._key()
@@ -133,6 +140,8 @@ class VisionLlmClient:
                 },
             ],
         }
+        if max_tokens is not None:
+            payload["max_tokens"] = max(64, int(max_tokens))
         request = urllib.request.Request(
             self.base_url + "/chat/completions",
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),

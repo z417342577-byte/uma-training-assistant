@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -8,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from uma_assistant.devices.base import NormalizedPoint
-from uma_assistant.runtime.screenshots import save_bgra_png
+from uma_assistant.runtime.screenshots import crop_rgb_png, save_bgra_png
 
 
 SCAN_SPECS: dict[str, dict[str, Any]] = {
@@ -17,20 +18,28 @@ SCAN_SPECS: dict[str, dict[str, Any]] = {
         "entries_key": "support_cards",
         "title": "支援卡库存列表",
         "fields": "card_id（可为空）、display_name、rarity、card_type、level、limit_break、fingerprint",
+        "crop": (0.055, 0.02, 0.45, 0.86),
     },
     "characters": {
         "page_type": "character_list",
         "entries_key": "characters",
         "title": "马娘卡库存列表",
         "fields": "item_id（可为空）、display_name、rarity、variant、limit_break、fingerprint",
+        "crop": None,
     },
     "hall_of_fame": {
         "page_type": "hall_of_fame_list",
         "entries_key": "hall_of_fame",
         "title": "殿堂马娘列表",
         "fields": "entry_id（可为空）、display_name、variant、rank、rating、scenario、fingerprint",
+        "crop": None,
     },
 }
+
+SUPPORT_FIRST_CARD_TARGET = NormalizedPoint(0.17, 0.165)
+SUPPORT_NEXT_ARROW_TARGET = NormalizedPoint(0.429, 0.201)
+SUPPORT_DETAIL_CLOSE_TARGET = NormalizedPoint(0.276, 0.923)
+SUPPORT_DETAIL_CROP = (0.115, 0.04, 0.36, 0.90)
 
 
 @dataclass(slots=True)
@@ -60,19 +69,22 @@ class VisionInventoryScanner:
         no_new_limit: int = 2,
         settle_seconds: float = 1.2,
         model_name: str = "",
+        ocr_engine=None,
     ) -> None:
         self.llm_client = llm_client
         self.max_screens = max(1, int(max_screens))
         self.no_new_limit = max(1, int(no_new_limit))
         self.settle_seconds = max(0.0, float(settle_seconds))
         self.model_name = model_name
+        self.ocr_engine = ocr_engine
 
     @staticmethod
     def _int(value: Any, default: int = 0) -> int:
         try:
             return int(value)
         except (TypeError, ValueError):
-            return default
+            match = re.search(r"\d+", str(value or ""))
+            return int(match.group()) if match else default
 
     @staticmethod
     def _generated_id(scan_type: str, entry: dict[str, Any]) -> str:
@@ -88,7 +100,15 @@ class VisionInventoryScanner:
         return f"scan_{scan_type}_{hashlib.sha1(basis.encode('utf-8')).hexdigest()[:12]}"
 
     def _normalize_entry(self, scan_type: str, entry: dict[str, Any]) -> dict[str, Any] | None:
-        name = "".join(str(entry.get("display_name", "")).split())
+        name_source = next(
+            (
+                entry.get(key)
+                for key in ("display_name", "name", "card_name", "title", "visual_description", "description")
+                if entry.get(key)
+            ),
+            "",
+        )
+        name = "".join(str(name_source).split())
         if not name or len(name) > 80:
             return None
         common = {
@@ -102,19 +122,31 @@ class VisionInventoryScanner:
             },
         }
         if scan_type == "support_cards":
+            card_type = next(
+                (entry.get(key) for key in ("card_type", "type", "attribute", "attr", "training_type") if entry.get(key)),
+                "",
+            )
+            limit_break = next(
+                (entry.get(key) for key in ("limit_break", "limit_break_count", "limitBreak", "uncap", "uncap_level", "breaks") if entry.get(key) is not None),
+                0,
+            )
             return {
                 **common,
                 "card_id": str(entry.get("card_id", "")).strip() or self._generated_id(scan_type, entry),
-                "card_type": str(entry.get("card_type", "")).strip(),
+                "card_type": str(card_type).strip(),
                 "level": max(0, self._int(entry.get("level"))),
-                "limit_break": max(0, self._int(entry.get("limit_break"))),
+                "limit_break": max(0, self._int(limit_break)),
             }
         if scan_type == "characters":
+            limit_break = next(
+                (entry.get(key) for key in ("limit_break", "limit_break_count", "limitBreak", "uncap", "uncap_level", "breaks") if entry.get(key) is not None),
+                0,
+            )
             return {
                 **common,
                 "item_id": str(entry.get("item_id", "")).strip() or self._generated_id(scan_type, entry),
                 "variant": str(entry.get("variant", "")).strip(),
-                "limit_break": max(0, self._int(entry.get("limit_break"))),
+                "limit_break": max(0, self._int(limit_break)),
             }
         if scan_type == "hall_of_fame":
             return {
@@ -144,12 +176,56 @@ class VisionInventoryScanner:
             f"entries 位于字段 {spec['entries_key']} 中，每项字段为：{spec['fields']}。"
             "has_more=true 表示列表下方可能还有更多内容；已经到底返回 false。"
         )
-        user = f"提取当前屏幕中所有完整可见的{spec['title']}条目，并严格返回 JSON。"
+        if scan_type == "support_cards":
+            system = (
+                "你是《赛马娘》日语客户端的支援卡列表视觉抽取器。截图左侧卡牌网格才是列表，右侧メニュー和底部导航全部忽略。"
+                "卡牌格通常不显示文字卡名，必须根据卡面插画识别对应的日文官方卡名；无法可靠识别时用简短画面描述并标记 confidence。"
+                "右上角彩色图标表示速度、耐力、力量、毅力、智力、友人、グループ等类型；左上角读稀有度；底部菱形数量读突破数；列表未显示等级时 level 填 0，不能猜。"
+                "只返回紧凑 JSON，不要 Markdown、推理过程或解释。固定结构："
+                '{"page_type":"support_card_list","support_cards":[{"display_name":"日文卡名或画面描述","rarity":"SSR/SR/R","card_type":"类型","level":0,"limit_break":0,"confidence":0.0}],"has_more":true,"confidence":0.0}。'
+            )
+            user = "提取左侧网格中所有基本完整可见的支援卡，忽略右侧菜单。必须返回 support_cards 数组。"
+        else:
+            user = f"提取当前屏幕中所有完整可见的{spec['title']}条目，并严格返回 JSON。"
         return system, user
+
+    @staticmethod
+    def _entry_list(data: dict[str, Any], spec: dict[str, Any]) -> list[Any]:
+        containers: list[Any] = [data]
+        for key in ("data", "result", "response"):
+            if isinstance(data.get(key), dict):
+                containers.append(data[key])
+        for container in containers:
+            for key in (spec["entries_key"], "entries", "cards", "items", "results", "support_cards", "characters", "hall_of_fame"):
+                value = container.get(key) if isinstance(container, dict) else None
+                if isinstance(value, list):
+                    return value
+                if isinstance(value, dict):
+                    for nested_key in ("entries", "cards", "items", "results"):
+                        nested = value.get(nested_key)
+                        if isinstance(nested, list):
+                            return nested
+            if isinstance(container, list):
+                return container
+        return []
+
+    @staticmethod
+    def _page_matches(scan_type: str, page_type: str) -> bool:
+        value = page_type.casefold()
+        expected = SCAN_SPECS[scan_type]["page_type"].casefold()
+        if value == expected or value == "list":
+            return True
+        if scan_type == "support_cards":
+            return "support" in value or "サポート" in value or "支援" in value
+        if scan_type == "characters":
+            return "character" in value or "idol" in value or "马娘" in value
+        return "hall" in value or "殿堂" in value
 
     def scan(self, scan_type: str, account_id: str, backend, screenshots_dir: str | Path) -> InventoryScanResult:
         if scan_type not in SCAN_SPECS:
             raise ValueError(f"不支持的库存扫描类型：{scan_type}")
+        if scan_type == "support_cards":
+            return self._scan_support_card_details(account_id, backend, screenshots_dir)
         spec = SCAN_SPECS[scan_type]
         result = InventoryScanResult(scan_type=scan_type, account_id=account_id)
         seen: dict[str, dict[str, Any]] = {}
@@ -161,18 +237,29 @@ class VisionInventoryScanner:
             screenshot = save_bgra_png(directory / f"scan-{scan_type}-{screen_index + 1:03d}.png", captured)
             result.screenshots.append(str(screenshot))
             result.screens += 1
+            model_image = screenshot
+            if spec.get("crop"):
+                model_image = crop_rgb_png(
+                    screenshot,
+                    directory / f"scan-{scan_type}-{screen_index + 1:03d}-crop.png",
+                    spec["crop"],
+                )
             try:
-                data = self.llm_client.complete_json(screenshot, system_prompt=system_prompt, user_prompt=user_prompt)
+                data = self.llm_client.complete_json(model_image, system_prompt=system_prompt, user_prompt=user_prompt)
             except Exception as exc:
                 raise InventoryScanError(f"第 {screen_index + 1} 屏视觉模型解析失败：{exc}") from exc
             page_type = str(data.get("page_type", "unknown")).strip()
-            if screen_index == 0 and page_type != spec["page_type"]:
-                raise InventoryScanError(
-                    f"当前页面不是已确认的{spec['title']}，模型返回 page_type={page_type}。未执行滚动或点击。"
-                )
-            raw_entries = data.get(spec["entries_key"], data.get("entries", []))
-            if not isinstance(raw_entries, list):
-                raw_entries = []
+            if not self._page_matches(scan_type, page_type):
+                if screen_index == 0:
+                    raise InventoryScanError(
+                        f"当前页面不是已确认的{spec['title']}，模型返回 page_type={page_type}。未执行滚动或点击。"
+                    )
+                result.stopped_reason = "left_list_page"
+                break
+            raw_entries = self._entry_list(data, spec)
+            if screen_index == 0 and not raw_entries:
+                keys = ", ".join(str(item) for item in data.keys())
+                result.warnings.append(f"模型返回 JSON 键为 [{keys}]，但条目数组为空")
             added = 0
             for raw_entry in raw_entries:
                 if not isinstance(raw_entry, dict):
@@ -201,5 +288,120 @@ class VisionInventoryScanner:
             time.sleep(self.settle_seconds)
         if not result.stopped_reason:
             result.stopped_reason = "max_screens"
+        result.finished_at = datetime.now(timezone.utc).isoformat()
+        return result
+
+    @staticmethod
+    def _first_dict(data: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any] | None:
+        containers: list[Any] = [data]
+        for container_key in ("data", "result", "response"):
+            if isinstance(data.get(container_key), dict):
+                containers.append(data[container_key])
+        for container in containers:
+            if not isinstance(container, dict):
+                continue
+            for key in keys:
+                value = container.get(key)
+                if isinstance(value, dict):
+                    return value
+                if isinstance(value, list) and value and isinstance(value[0], dict):
+                    return value[0]
+        return None
+
+    def _support_detail_prompt(self) -> tuple[str, str]:
+        system = (
+            "你是《赛马娘》日语客户端的単张支援卡详情页抽取器。只读取当前详情弹窗，不读取右侧模糊菜单。"
+            "返回紧凑 JSON，不要 Markdown、解释或推理过程。固定结构："
+            '{"page_type":"support_card_detail","support_card":{"display_name":"完整日文卡名","rarity":"SSR/SR/R","card_type":"速度/耐力/力量/毅力/智力/友人/グループ等","level":0,"limit_break":0,"confidence":0.0},"confidence":0.0}。'
+            "display_name 要合并方括号内的卡名和下方角色/团队名，例如 `[卡名] チーム＜シリウス＞`；不能只返回团队名。"
+            "稀有度从左上角 SSR/SR/R 读取；突破数数卡面下方已点亮的菱形，最多 4；详情页没有显示等级时 level 填 0。"
+        )
+        return system, "读取当前这一张支援卡的详情并严格返回 JSON。"
+
+    def _detail_ocr_hint(self, screenshot: str | Path) -> str:
+        if self.ocr_engine is None:
+            return ""
+        try:
+            result = self.ocr_engine.recognize(screenshot, language="ja")
+        except Exception:
+            return ""
+        hints: list[str] = []
+        for line in result.lines:
+            text = line.text.strip()
+            if not text or "UmamusumePrettyDerby" in text:
+                continue
+            if line.words:
+                min_x = min(word.x for word in line.words)
+                min_y = min(word.y for word in line.words)
+                if min_y > result.image_height * 0.35 or min_x > result.image_width * 0.58:
+                    continue
+            hints.append(text)
+        return "；".join(hints[:12])
+
+    def _scan_support_card_details(self, account_id: str, backend, screenshots_dir: str | Path) -> InventoryScanResult:
+        result = InventoryScanResult(scan_type="support_cards", account_id=account_id)
+        directory = Path(screenshots_dir)
+        system_prompt, user_prompt = self._support_detail_prompt()
+        seen: set[str] = set()
+        opened = False
+        try:
+            backend.tap(SUPPORT_FIRST_CARD_TARGET)
+            time.sleep(self.settle_seconds)
+            for index in range(self.max_screens):
+                captured = backend.capture_game_viewport()
+                screenshot = save_bgra_png(directory / f"scan-support-detail-{index + 1:04d}.png", captured)
+                crop = crop_rgb_png(
+                    screenshot,
+                    directory / f"scan-support-detail-{index + 1:04d}-crop.png",
+                    SUPPORT_DETAIL_CROP,
+                )
+                result.screenshots.append(str(screenshot))
+                result.screens += 1
+                ocr_hint = self._detail_ocr_hint(screenshot)
+                detail_user_prompt = user_prompt + (f"\nWindows OCR 辅助线索（可能有误，请与图像核对）：{ocr_hint}" if ocr_hint else "")
+                try:
+                    data = self.llm_client.complete_json(crop, system_prompt=system_prompt, user_prompt=detail_user_prompt, max_tokens=700)
+                except Exception as exc:
+                    raise InventoryScanError(f"第 {index + 1} 张支援卡详情解析失败：{exc}") from exc
+                page_type = str(data.get("page_type", "unknown")).strip().casefold()
+                if index == 0 and "support" not in page_type and "サポート" not in page_type:
+                    keys = ", ".join(str(item) for item in data.keys())
+                    raise InventoryScanError(f"点击首张卡后未识别到支援卡详情页（page_type={page_type}，字段=[{keys}]）")
+                if "detail" not in page_type and "詳細" not in page_type and "详情" not in page_type:
+                    result.stopped_reason = "left_detail_page"
+                    break
+                opened = True
+                raw_card = self._first_dict(data, ("support_card", "card", "support_cards", "entries", "data"))
+                if raw_card is None:
+                    keys = ", ".join(str(item) for item in data.keys())
+                    result.warnings.append(f"第 {index + 1} 张详情页没有卡片对象，响应字段=[{keys}]")
+                    result.stopped_reason = "empty_detail_response"
+                    break
+                raw_card.setdefault("card_name", raw_card.get("display_name") or raw_card.get("name") or raw_card.get("title"))
+                entry = self._normalize_entry("support_cards", raw_card)
+                if entry is None:
+                    result.warnings.append(f"第 {index + 1} 张详情页卡名无效")
+                    result.stopped_reason = "invalid_detail_entry"
+                    break
+                identity = self._identity("support_cards", entry)
+                if identity in seen:
+                    result.stopped_reason = "repeated_card_or_end"
+                    break
+                seen.add(identity)
+                result.records.append(entry)
+                if index + 1 >= self.max_screens:
+                    result.stopped_reason = "max_cards"
+                    break
+                backend.tap(SUPPORT_NEXT_ARROW_TARGET)
+                time.sleep(self.settle_seconds)
+        finally:
+            if opened:
+                try:
+                    backend.tap(SUPPORT_DETAIL_CLOSE_TARGET)
+                    time.sleep(min(self.settle_seconds, 0.8))
+                except Exception as exc:
+                    result.warnings.append(f"关闭支援卡详情页失败：{exc}")
+        if not result.stopped_reason:
+            result.stopped_reason = "completed"
         result.finished_at = datetime.now(timezone.utc).isoformat()
         return result

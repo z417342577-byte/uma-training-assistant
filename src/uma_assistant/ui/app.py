@@ -1038,7 +1038,8 @@ class FormationPage(BasePage):
             return
         self.scan_status_label.configure(text=f"扫描完成：{result.screens} 屏 / {len(result.records)} 条")
         if not result.records:
-            messagebox.showinfo("扫描完成", f"读取 {result.screens} 屏，未发现可导入条目。停止原因：{result.stopped_reason}", parent=self)
+            diagnostic = "\n".join(result.warnings[:5])
+            messagebox.showinfo("扫描完成", f"读取 {result.screens} 屏，未发现可导入条目。停止原因：{result.stopped_reason}" + (f"\n\n{diagnostic}" if diagnostic else ""), parent=self)
             return
         preview = result.records[:8]
         lines = [f"· {item.get('display_name', '?')}  {item.get('rarity', '')}  {item.get('card_type', item.get('variant', ''))}" for item in preview]
