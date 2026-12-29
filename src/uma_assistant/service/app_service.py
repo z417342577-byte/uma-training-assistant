@@ -345,8 +345,22 @@ class AppService:
         if result.account_id and result.status in {"matched", "created"}:
             task.account_id = result.account_id
             self.tasks.save(task)
+            self.set_current_account(result.account_id)
             self.event_log.write("task.account_bound", "任务已绑定识别到的账号", task_id=task_id, account_id=result.account_id)
         return result, task
+
+    def identify_and_register_account(
+        self,
+        trainer_id: str,
+        trainer_name: str,
+        *,
+        confirm_mismatch: bool = False,
+    ) -> AccountIdentityResult:
+        result = self.identify_account(trainer_id, trainer_name, confirm_mismatch=confirm_mismatch)
+        if result.account_id and result.status in {"matched", "created"}:
+            self.set_current_account(result.account_id)
+            self.event_log.write("account.registered", "当前账号已登记", account_id=result.account_id, trainer_id=result.trainer_id)
+        return result
 
     def save_task(self, task: MultiRoundTask) -> None:
         if not task.task_id:
@@ -375,6 +389,24 @@ class AppService:
     def active_task(self) -> MultiRoundTask | None:
         task_id = self.settings().active_task_id
         return self.tasks.get(task_id) if task_id else None
+
+    def current_account(self) -> dict | None:
+        settings = self.settings()
+        accounts = self.accounts.list()
+        if settings.current_account_id:
+            account = next((item for item in accounts if item["account_id"] == settings.current_account_id), None)
+            if account:
+                return account
+        if len(accounts) == 1:
+            return accounts[0]
+        return None
+
+    def set_current_account(self, account_id: str) -> None:
+        if not self._account_exists(account_id):
+            raise ValueError("账号不存在")
+        settings = self.settings()
+        settings.current_account_id = account_id
+        self.save_settings(settings)
 
     def account_profile_reader(self):
         from uma_assistant.recognition.llm import VisionLlmClient

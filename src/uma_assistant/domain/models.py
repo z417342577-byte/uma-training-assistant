@@ -158,6 +158,7 @@ class AssistantSettings:
     screenshot_retention_days: int = 7
     log_retention_days: int = 7
     active_task_id: str = ""
+    current_account_id: str = ""
     llm_scan_enabled: bool = False
     llm_provider: str = "openai_compatible"
     llm_base_url: str = ""

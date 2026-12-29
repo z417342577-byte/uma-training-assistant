@@ -30,7 +30,7 @@ from uma_assistant.domain.models import (
     StaminaRecoveryPreset,
 )
 from uma_assistant.service import AppService
-from uma_assistant.runtime.screenshots import save_bgra_bmp
+from uma_assistant.runtime.screenshots import save_bgra_bmp, save_bgra_png
 from uma_assistant.ui.theme import COLORS, configure_styles
 from uma_assistant.version import APP_NAME, VERSION
 from uma_assistant.workflows.account_identification import AccountIdentificationWorkflow, account_identification_steps
@@ -464,6 +464,7 @@ class FormationPage(BasePage):
         self.account_combo.pack(side="left", padx=(0, 8))
         self.account_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_data())
         ttk.Button(bar, text="导入账号资料包", style="Accent.TButton", command=self._import_account_package).pack(side="left", padx=8)
+        ttk.Button(bar, text="登记／切换账号", command=lambda: self.app.show_page("runtime")).pack(side="left", padx=4)
         ttk.Label(bar, text="资料包可同时更新马娘卡、支援卡、殿堂马娘、比赛与日程", style="CardMuted.TLabel").pack(side="left", padx=8)
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True)
@@ -737,7 +738,11 @@ class FormationPage(BasePage):
         accounts = self.service.accounts.list()
         self.account_map = {f"{item['display_name']} · {item['account_id'][-6:]}": item["account_id"] for item in accounts}
         self.account_combo.configure(values=list(self.account_map))
-        if self.account_map and self.account_combo.get() not in self.account_map:
+        current = self.service.current_account()
+        current_label = next((label for label, value in self.account_map.items() if current and value == current["account_id"]), "")
+        if current_label:
+            self.account_combo.set(current_label)
+        elif self.account_map and self.account_combo.get() not in self.account_map:
             self.account_combo.set(next(iter(self.account_map)))
         self._refresh_data()
 
@@ -1283,16 +1288,24 @@ class RuntimePage(BasePage):
 
     def refresh(self) -> None:
         task = self.service.active_task()
+        current_account = self.service.current_account()
         if task is None:
             self.current_title.configure(text="当前无运行中的任务")
-            self.current_subtitle.configure(text="可在“多轮任务”中保存并开始执行。")
-            self.task_summary.configure(text="尚未启动任务。")
+            if current_account:
+                self.current_subtitle.configure(text="账号扫描可独立运行，不依赖育成任务；登记后可直接用于编成和库存扫描。")
+                self.task_summary.configure(text=f"当前账号：{current_account['display_name']} · ID {current_account.get('trainer_id') or '—'}\n尚未启动育成任务。")
+            else:
+                self.current_subtitle.configure(text="可直接刷新画面或登记账号，不需要先启动育成任务。")
+                self.task_summary.configure(text="尚未登记账号，也尚未启动任务。")
         else:
             account = next((item for item in self.service.accounts.list() if item["account_id"] == task.account_id), None)
             title = f"任务 · {task.task_id[-6:]} · " + ("已绑定账号" if account else "等待识别账号")
             self.current_title.configure(text=title)
-            self.current_subtitle.configure(text="任务已进入运行准备阶段；请先从游戏首页打开训练员资料页确认账号。")
-            account_line = f"账号：{account['display_name']} · ID {account.get('trainer_id') or '—'}" if account else "账号：待通过训练员 ID 与昵称识别"
+            self.current_subtitle.configure(text="任务已进入运行准备阶段；可扫描当前账号并绑定到任务。")
+            shown = account or current_account
+            account_line = f"账号：{shown['display_name']} · ID {shown.get('trainer_id') or '—'}" if shown else "账号：待通过训练员 ID 与昵称识别"
+            if account is None and current_account:
+                account_line += "（已登记为当前账号）"
             self.task_summary.configure(text=f"平台：{task.execution_target.backend_id or self.service.settings().startup_backend_id}\n{account_line}\n最大轮数：{task.max_rounds} · 单场闹钟上限：{task.max_alarm_per_run}")
         latest = self.service.runs.latest()
         self.recent_text.configure(state="normal")
@@ -1312,8 +1325,8 @@ class RuntimePage(BasePage):
             backend = self.service.registry.get(settings.startup_backend_id)
             backend.connect(settings.startup_device_id)
             captured = backend.capture_game_viewport()
-            path = self.service.paths.screenshots_dir / "runtime-latest.bmp"
-            save_bgra_bmp(path, captured)
+            path = self.service.paths.screenshots_dir / "runtime-latest.png"
+            save_bgra_png(path, captured)
             image = tk.PhotoImage(file=str(path))
             factor = max(1, image.width() // 380, image.height() // 420)
             if factor > 1:
@@ -1327,10 +1340,6 @@ class RuntimePage(BasePage):
             messagebox.showerror("刷新画面失败", str(exc), parent=self)
 
     def _open_profile_and_read(self) -> None:
-        task = self.service.active_task()
-        if task is None:
-            messagebox.showwarning("没有运行任务", "请先在多轮任务页开始执行任务。", parent=self)
-            return
         settings = self.service.settings()
         if not settings.startup_backend_id or not settings.startup_device_id:
             messagebox.showwarning("没有设备", "请先在设备连接页选择启动设备。", parent=self)
@@ -1381,22 +1390,26 @@ class RuntimePage(BasePage):
 
     def _bind_account(self) -> None:
         task = self.service.active_task()
-        if task is None:
-            messagebox.showwarning("没有运行任务", "请先在多轮任务页开始执行任务。", parent=self)
-            return
         trainer_id = self.trainer_id_var.get().strip()
         trainer_name = self.trainer_name_var.get().strip()
         try:
-            result, _task = self.service.identify_and_bind_task(task.task_id, trainer_id, trainer_name)
+            if task is not None:
+                result, _task = self.service.identify_and_bind_task(task.task_id, trainer_id, trainer_name)
+            else:
+                result = self.service.identify_and_register_account(trainer_id, trainer_name)
             if result.requires_confirmation:
                 if not messagebox.askyesno("昵称不一致", f"{result.message}\n是否按新的昵称继续绑定？", parent=self):
                     return
-                result, _task = self.service.identify_and_bind_task(task.task_id, trainer_id, trainer_name, confirm_mismatch=True)
+                if task is not None:
+                    result, _task = self.service.identify_and_bind_task(task.task_id, trainer_id, trainer_name, confirm_mismatch=True)
+                else:
+                    result = self.service.identify_and_register_account(trainer_id, trainer_name, confirm_mismatch=True)
         except Exception as exc:
             messagebox.showerror("账号绑定失败", str(exc), parent=self)
             return
         if result.status in {"matched", "created"}:
-            messagebox.showinfo("账号已确定", f"账号：{result.display_name}\n训练员 ID：{result.trainer_id}\n结果：{result.message}", parent=self)
+            target = "已绑定当前任务" if task is not None else "已登记为当前账号，可在编成方案中扫描库存"
+            messagebox.showinfo("账号已确定", f"账号：{result.display_name}\n训练员 ID：{result.trainer_id}\n结果：{result.message}\n{target}", parent=self)
             self.refresh()
         else:
             messagebox.showwarning("账号未确定", result.message, parent=self)

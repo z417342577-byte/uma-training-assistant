@@ -4,12 +4,14 @@ import os
 import shutil
 import unittest
 import uuid
+from types import SimpleNamespace
 from datetime import datetime, timezone
 from pathlib import Path
 
 from uma_assistant.domain.models import AssistantSettings
 from uma_assistant.runtime.paths import AppPaths
 from uma_assistant.service import AppService
+from uma_assistant.runtime.screenshots import save_bgra_png
 
 
 class SettingsAndUsageTests(unittest.TestCase):
@@ -57,6 +59,20 @@ class SettingsAndUsageTests(unittest.TestCase):
         self.assertNotIn(b"unit-test-secret", encrypted_file.read_bytes())
         self.service.save_llm_api_key("")
         self.assertEqual(self.service.llm_api_key(), "")
+
+    def test_bgra_screenshot_is_written_as_valid_tk_loadable_png(self) -> None:
+        import tkinter as tk
+
+        captured = SimpleNamespace(width=2, height=2, stride=8, data=bytes([0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0]))
+        path = save_bgra_png(self.root / "sample.png", captured)
+        self.assertEqual(path.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            image = tk.PhotoImage(file=str(path))
+            self.assertEqual((image.width(), image.height()), (2, 2))
+        finally:
+            root.destroy()
 
 
 if __name__ == "__main__":

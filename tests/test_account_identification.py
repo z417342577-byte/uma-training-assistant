@@ -33,6 +33,14 @@ class AccountIdentificationTests(unittest.TestCase):
         account = self.service.accounts.find_by_trainer_id("728980148")
         self.assertEqual(account["trainer_name"], "测试训练员")
 
+    def test_account_can_be_registered_without_any_task(self) -> None:
+        self.assertIsNone(self.service.active_task())
+        result = self.service.identify_and_register_account("987654321", "独立账号")
+        self.assertEqual(result.status, "created")
+        current = self.service.current_account()
+        self.assertEqual(current["account_id"], result.account_id)
+        self.assertEqual(current["trainer_id"], "987654321")
+
     def test_same_trainer_id_and_nickname_matches_existing_account(self) -> None:
         first = self.service.identify_account("728980148", "测试训练员")
         second = self.service.identify_account("728 980 148", "测试训练员")
