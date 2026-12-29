@@ -29,6 +29,7 @@ from uma_assistant.domain.models import (
 )
 from uma_assistant.runtime.event_log import EventLog
 from uma_assistant.runtime.paths import AppPaths
+from uma_assistant.runtime.resources import bundled_catalog_package
 from uma_assistant.workflows.stamina import StaminaWorkflow
 
 
@@ -42,7 +43,12 @@ class PreflightResult:
 
 
 class AppService:
-    def __init__(self, paths: AppPaths | None = None, registry: DeviceRegistry | None = None) -> None:
+    def __init__(
+        self,
+        paths: AppPaths | None = None,
+        registry: DeviceRegistry | None = None,
+        bundled_catalog_path: str | Path | None = None,
+    ) -> None:
         self.paths = (paths or AppPaths.discover()).ensure()
         self.database = Database(self.paths.database_file)
         self.database.initialize()
@@ -57,6 +63,20 @@ class AppService:
         self.stamina_usage = StaminaUsageRepository(self.database)
         self.catalog = CatalogService(self.database)
         self.stamina_workflow = StaminaWorkflow(self.stamina_inventory, self.stamina_usage)
+        self._seed_bundled_catalog(bundled_catalog_path)
+
+    def _seed_bundled_catalog(self, explicit_path: str | Path | None) -> None:
+        if self.catalog.active_version() is not None:
+            return
+        path = Path(explicit_path) if explicit_path is not None else bundled_catalog_package()
+        if path is None or not path.is_file():
+            return
+        try:
+            package = load_catalog_package(path)
+            self.catalog.import_package(package, confirm=True)
+            self.event_log.write("catalog.seeded", "已导入随应用分发的基础目录", version=package.version, items=len(package.items))
+        except Exception as exc:
+            self.event_log.write("catalog.seed_failed", "基础目录导入失败", error=str(exc), path=str(path))
 
     def settings(self) -> AssistantSettings:
         return self.settings_repo.get()

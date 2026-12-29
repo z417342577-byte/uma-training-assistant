@@ -143,6 +143,44 @@ class DataAndServiceTests(unittest.TestCase):
         self.assertEqual(self.service.catalog.active_version(), "2026.12.29.1")
         self.assertEqual(self.service.catalog.counts(), {"skill": 1})
 
+    def test_bundled_catalog_seeds_empty_runtime_and_does_not_overwrite_user_update(self) -> None:
+        seeded_root = self.temp_path / "seeded-app"
+        bundled_path = self.temp_path / "bundled.json"
+        bundled_path.write_text(
+            json.dumps(
+                {
+                    "version": "base-1",
+                    "source": "bundled_seed",
+                    "items": [
+                        {"internal_id": "skill_seed", "canonical_japanese_name": "基礎スキル", "category": "skill"}
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        seeded_service = AppService(AppPaths(seeded_root), bundled_catalog_path=bundled_path)
+        self.assertEqual(seeded_service.catalog.active_version(), "base-1")
+        self.assertEqual(seeded_service.catalog.counts(), {"skill": 1})
+
+        update_path = self.temp_path / "user-update.json"
+        update_path.write_text(
+            json.dumps(
+                {
+                    "version": "user-2",
+                    "source": "imported_package",
+                    "items": [
+                        {"internal_id": "skill_user", "canonical_japanese_name": "更新スキル", "category": "skill"}
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        seeded_service.import_catalog_package(update_path, confirm=True)
+        restarted = AppService(AppPaths(seeded_root), bundled_catalog_path=bundled_path)
+        self.assertEqual(restarted.catalog.active_version(), "user-2")
+
 
 if __name__ == "__main__":
     unittest.main()

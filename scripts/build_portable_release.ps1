@@ -63,8 +63,12 @@ $env:UMA_SOURCE = Join-Path $Root "src\uma_assistant"
 $env:UMA_DEST = Join-Path $Payload "app\uma_assistant"
 & $ProjectPython -c "import os, shutil; shutil.copytree(os.environ['UMA_SOURCE'], os.environ['UMA_DEST'], ignore=shutil.ignore_patterns('__pycache__','*.pyc'))"
 if ($LASTEXITCODE) { throw "应用源码打包失败" }
+$env:UMA_RESOURCES_SOURCE = Join-Path $Root "resources"
+$env:UMA_RESOURCES_DEST = Join-Path $Payload "resources"
+& $ProjectPython -c "import os, shutil; shutil.copytree(os.environ['UMA_RESOURCES_SOURCE'], os.environ['UMA_RESOURCES_DEST'], ignore=shutil.ignore_patterns('__pycache__','*.pyc'))"
+if ($LASTEXITCODE) { throw "内置目录资源打包失败" }
 
-& $ProjectPython "scripts\build_release.py" --artifact-dir $Payload --version $Version --base-url $BaseUrl --relative-urls --executable "python\pythonw.exe" --selftest-file "python\pythonw.exe" --selftest-file "app\uma_assistant\__main__.py" --launch-executable "python\pythonw.exe" --launch-arg=-m --launch-arg uma_assistant --output-dir $Release
+& $ProjectPython "scripts\build_release.py" --artifact-dir $Payload --version $Version --base-url $BaseUrl --relative-urls --executable "python\pythonw.exe" --selftest-file "python\pythonw.exe" --selftest-file "app\uma_assistant\__main__.py" --selftest-file "resources\catalog\base-catalog.json" --launch-executable "python\pythonw.exe" --launch-arg=-m --launch-arg uma_assistant --output-dir $Release
 if ($LASTEXITCODE) { throw "运行时清单构建失败" }
 
 Copy-Item -LiteralPath (Join-Path $NativeDir "uma-bootstrap.exe") -Destination (Join-Path $Release "UmaBootstrap.exe") -Force
