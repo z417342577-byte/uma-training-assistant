@@ -8,8 +8,15 @@ from uma_assistant.domain.enums import RunStatus
 from uma_assistant.domain.models import (
     AssistantSettings,
     DeviceProfile,
+    HallOfFameEntry,
+    InheritanceFormationPreset,
     MultiRoundTask,
+    OwnedCharacterCard,
+    OwnedSupportCard,
+    RaceDefinition,
+    RaceSchedulePreset,
     StaminaItemStock,
+    SupportFormationPreset,
     utc_now,
 )
 from uma_assistant.domain.serialization import dataclass_from_dict, to_primitive
@@ -321,3 +328,245 @@ class StaminaUsageRepository:
         with self.database.connection() as connection:
             rows = connection.execute(sql, parameters).fetchall()
         return [dict(row) for row in rows]
+
+
+class AccountLibraryRepository:
+    def __init__(self, database: Database) -> None:
+        self.database = database
+
+    def upsert_character(self, item: OwnedCharacterCard) -> None:
+        item.updated_at = utc_now()
+        with self.database.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO account_characters(account_id, item_id, display_name, rarity, variant, limit_break, fingerprint, payload, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, item_id) DO UPDATE SET
+                    display_name=excluded.display_name, rarity=excluded.rarity, variant=excluded.variant,
+                    limit_break=excluded.limit_break, fingerprint=excluded.fingerprint,
+                    payload=excluded.payload, updated_at=excluded.updated_at
+                """,
+                (
+                    item.account_id,
+                    item.item_id,
+                    item.display_name,
+                    item.rarity,
+                    item.variant,
+                    item.limit_break,
+                    item.fingerprint,
+                    _json(item),
+                    _iso(item.updated_at),
+                ),
+            )
+
+    def list_characters(self, account_id: str) -> list[OwnedCharacterCard]:
+        with self.database.connection() as connection:
+            rows = connection.execute(
+                "SELECT payload FROM account_characters WHERE account_id = ? ORDER BY display_name COLLATE NOCASE",
+                (account_id,),
+            ).fetchall()
+        return [dataclass_from_dict(OwnedCharacterCard, json.loads(row["payload"])) for row in rows]
+
+    def delete_character(self, account_id: str, item_id: str) -> None:
+        with self.database.transaction() as connection:
+            connection.execute("DELETE FROM account_characters WHERE account_id = ? AND item_id = ?", (account_id, item_id))
+
+    def upsert_support_card(self, item: OwnedSupportCard) -> None:
+        item.updated_at = utc_now()
+        with self.database.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO account_support_cards(account_id, card_id, display_name, rarity, card_type, level, limit_break, fingerprint, payload, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, card_id) DO UPDATE SET
+                    display_name=excluded.display_name, rarity=excluded.rarity, card_type=excluded.card_type,
+                    level=excluded.level, limit_break=excluded.limit_break, fingerprint=excluded.fingerprint,
+                    payload=excluded.payload, updated_at=excluded.updated_at
+                """,
+                (
+                    item.account_id,
+                    item.card_id,
+                    item.display_name,
+                    item.rarity,
+                    item.card_type,
+                    item.level,
+                    item.limit_break,
+                    item.fingerprint,
+                    _json(item),
+                    _iso(item.updated_at),
+                ),
+            )
+
+    def list_support_cards(self, account_id: str) -> list[OwnedSupportCard]:
+        with self.database.connection() as connection:
+            rows = connection.execute(
+                "SELECT payload FROM account_support_cards WHERE account_id = ? ORDER BY rarity DESC, display_name COLLATE NOCASE",
+                (account_id,),
+            ).fetchall()
+        return [dataclass_from_dict(OwnedSupportCard, json.loads(row["payload"])) for row in rows]
+
+    def delete_support_card(self, account_id: str, card_id: str) -> None:
+        with self.database.transaction() as connection:
+            connection.execute("DELETE FROM account_support_cards WHERE account_id = ? AND card_id = ?", (account_id, card_id))
+
+    def upsert_hall_of_fame(self, item: HallOfFameEntry) -> None:
+        item.recorded_at = utc_now()
+        with self.database.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO account_hall_of_fame(account_id, entry_id, display_name, variant, rank, rating, scenario, fingerprint, payload, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, entry_id) DO UPDATE SET
+                    display_name=excluded.display_name, variant=excluded.variant, rank=excluded.rank,
+                    rating=excluded.rating, scenario=excluded.scenario, fingerprint=excluded.fingerprint,
+                    payload=excluded.payload, updated_at=excluded.updated_at
+                """,
+                (
+                    item.account_id,
+                    item.entry_id,
+                    item.display_name,
+                    item.variant,
+                    item.rank,
+                    item.rating,
+                    item.scenario,
+                    item.fingerprint,
+                    _json(item),
+                    _iso(item.recorded_at),
+                ),
+            )
+
+    def list_hall_of_fame(self, account_id: str) -> list[HallOfFameEntry]:
+        with self.database.connection() as connection:
+            rows = connection.execute(
+                "SELECT payload FROM account_hall_of_fame WHERE account_id = ? ORDER BY rating DESC, display_name COLLATE NOCASE",
+                (account_id,),
+            ).fetchall()
+        return [dataclass_from_dict(HallOfFameEntry, json.loads(row["payload"])) for row in rows]
+
+    def delete_hall_of_fame(self, account_id: str, entry_id: str) -> None:
+        with self.database.transaction() as connection:
+            connection.execute("DELETE FROM account_hall_of_fame WHERE account_id = ? AND entry_id = ?", (account_id, entry_id))
+
+
+class RaceRepository:
+    def __init__(self, database: Database) -> None:
+        self.database = database
+
+    def upsert_definition(self, race: RaceDefinition) -> None:
+        with self.database.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO race_definitions(race_id, display_name, grade, venue, surface, distance, direction, fan_count, payload, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(race_id) DO UPDATE SET
+                    display_name=excluded.display_name, grade=excluded.grade, venue=excluded.venue,
+                    surface=excluded.surface, distance=excluded.distance, direction=excluded.direction,
+                    fan_count=excluded.fan_count, payload=excluded.payload, updated_at=excluded.updated_at
+                """,
+                (
+                    race.race_id,
+                    race.display_name,
+                    race.grade,
+                    race.venue,
+                    race.surface,
+                    race.distance,
+                    race.direction,
+                    race.fan_count,
+                    _json(race),
+                    _iso(),
+                ),
+            )
+
+    def list_definitions(self) -> list[RaceDefinition]:
+        with self.database.connection() as connection:
+            rows = connection.execute("SELECT payload FROM race_definitions ORDER BY display_name COLLATE NOCASE").fetchall()
+        return [dataclass_from_dict(RaceDefinition, json.loads(row["payload"])) for row in rows]
+
+    def delete_definition(self, race_id: str) -> None:
+        with self.database.transaction() as connection:
+            connection.execute("DELETE FROM race_definitions WHERE race_id = ?", (race_id,))
+
+    def save_schedule(self, preset: RaceSchedulePreset) -> None:
+        preset.updated_at = utc_now()
+        with self.database.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO race_schedule_presets(preset_id, name, game_binding_slot, payload, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(preset_id) DO UPDATE SET
+                    name=excluded.name, game_binding_slot=excluded.game_binding_slot,
+                    payload=excluded.payload, updated_at=excluded.updated_at
+                """,
+                (preset.preset_id, preset.name, preset.game_binding_slot, _json(preset), _iso(preset.updated_at)),
+            )
+
+    def get_schedule(self, preset_id: str) -> RaceSchedulePreset | None:
+        with self.database.connection() as connection:
+            row = connection.execute("SELECT payload FROM race_schedule_presets WHERE preset_id = ?", (preset_id,)).fetchone()
+        return dataclass_from_dict(RaceSchedulePreset, json.loads(row["payload"])) if row else None
+
+    def list_schedules(self) -> list[RaceSchedulePreset]:
+        with self.database.connection() as connection:
+            rows = connection.execute("SELECT payload FROM race_schedule_presets ORDER BY name COLLATE NOCASE").fetchall()
+        return [dataclass_from_dict(RaceSchedulePreset, json.loads(row["payload"])) for row in rows]
+
+    def delete_schedule(self, preset_id: str) -> None:
+        with self.database.transaction() as connection:
+            connection.execute("DELETE FROM race_schedule_presets WHERE preset_id = ?", (preset_id,))
+
+
+class FormationRepository:
+    def __init__(self, database: Database) -> None:
+        self.database = database
+
+    def save_support(self, preset: SupportFormationPreset) -> None:
+        preset.updated_at = utc_now()
+        with self.database.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO support_formations(preset_id, account_id, name, payload, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(preset_id) DO UPDATE SET
+                    account_id=excluded.account_id, name=excluded.name,
+                    payload=excluded.payload, updated_at=excluded.updated_at
+                """,
+                (preset.preset_id, preset.account_id, preset.name, _json(preset), _iso(preset.updated_at)),
+            )
+
+    def list_support(self, account_id: str | None = None) -> list[SupportFormationPreset]:
+        with self.database.connection() as connection:
+            if account_id:
+                rows = connection.execute("SELECT payload FROM support_formations WHERE account_id = ? ORDER BY name COLLATE NOCASE", (account_id,)).fetchall()
+            else:
+                rows = connection.execute("SELECT payload FROM support_formations ORDER BY name COLLATE NOCASE").fetchall()
+        return [dataclass_from_dict(SupportFormationPreset, json.loads(row["payload"])) for row in rows]
+
+    def delete_support(self, preset_id: str) -> None:
+        with self.database.transaction() as connection:
+            connection.execute("DELETE FROM support_formations WHERE preset_id = ?", (preset_id,))
+
+    def save_inheritance(self, preset: InheritanceFormationPreset) -> None:
+        preset.updated_at = utc_now()
+        with self.database.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO inheritance_formations(preset_id, account_id, name, payload, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(preset_id) DO UPDATE SET
+                    account_id=excluded.account_id, name=excluded.name,
+                    payload=excluded.payload, updated_at=excluded.updated_at
+                """,
+                (preset.preset_id, preset.account_id, preset.name, _json(preset), _iso(preset.updated_at)),
+            )
+
+    def list_inheritance(self, account_id: str | None = None) -> list[InheritanceFormationPreset]:
+        with self.database.connection() as connection:
+            if account_id:
+                rows = connection.execute("SELECT payload FROM inheritance_formations WHERE account_id = ? ORDER BY name COLLATE NOCASE", (account_id,)).fetchall()
+            else:
+                rows = connection.execute("SELECT payload FROM inheritance_formations ORDER BY name COLLATE NOCASE").fetchall()
+        return [dataclass_from_dict(InheritanceFormationPreset, json.loads(row["payload"])) for row in rows]
+
+    def delete_inheritance(self, preset_id: str) -> None:
+        with self.database.transaction() as connection:
+            connection.execute("DELETE FROM inheritance_formations WHERE preset_id = ?", (preset_id,))

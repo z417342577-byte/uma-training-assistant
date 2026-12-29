@@ -22,7 +22,7 @@ class DesktopSmokeTests(unittest.TestCase):
             app.withdraw()
             try:
                 app.update_idletasks()
-                expected = {"home", "tasks", "devices", "stamina", "library", "logs", "settings"}
+                expected = {"home", "tasks", "formations", "devices", "stamina", "library", "logs", "settings"}
                 self.assertEqual(set(app.pages), expected)
                 for page_id in expected:
                     app.show_page(page_id)

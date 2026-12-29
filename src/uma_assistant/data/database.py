@@ -123,6 +123,91 @@ CREATE TABLE IF NOT EXISTS catalog_items (
 
 CREATE INDEX IF NOT EXISTS idx_catalog_items_name ON catalog_items(canonical_name);
 
+CREATE TABLE IF NOT EXISTS account_characters (
+    account_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    rarity TEXT NOT NULL DEFAULT '',
+    variant TEXT NOT NULL DEFAULT '',
+    limit_break INTEGER NOT NULL DEFAULT 0,
+    fingerprint TEXT NOT NULL DEFAULT '',
+    payload TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, item_id),
+    FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS account_support_cards (
+    account_id TEXT NOT NULL,
+    card_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    rarity TEXT NOT NULL DEFAULT '',
+    card_type TEXT NOT NULL DEFAULT '',
+    level INTEGER NOT NULL DEFAULT 0,
+    limit_break INTEGER NOT NULL DEFAULT 0,
+    fingerprint TEXT NOT NULL DEFAULT '',
+    payload TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, card_id),
+    FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_account_support_type ON account_support_cards(account_id, card_type);
+
+CREATE TABLE IF NOT EXISTS account_hall_of_fame (
+    account_id TEXT NOT NULL,
+    entry_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    variant TEXT NOT NULL DEFAULT '',
+    rank TEXT NOT NULL DEFAULT '',
+    rating INTEGER NOT NULL DEFAULT 0,
+    scenario TEXT NOT NULL DEFAULT '',
+    fingerprint TEXT NOT NULL DEFAULT '',
+    payload TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, entry_id),
+    FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS race_definitions (
+    race_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    grade TEXT NOT NULL DEFAULT '',
+    venue TEXT NOT NULL DEFAULT '',
+    surface TEXT NOT NULL DEFAULT '',
+    distance INTEGER NOT NULL DEFAULT 0,
+    direction TEXT NOT NULL DEFAULT '',
+    fan_count INTEGER NOT NULL DEFAULT 0,
+    payload TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS race_schedule_presets (
+    preset_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    game_binding_slot INTEGER,
+    payload TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS support_formations (
+    preset_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS inheritance_formations (
+    preset_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS audit_events (
     event_id INTEGER PRIMARY KEY AUTOINCREMENT,
     timestamp TEXT NOT NULL,

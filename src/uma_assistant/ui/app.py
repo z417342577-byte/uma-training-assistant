@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import uuid
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog
@@ -15,7 +16,13 @@ from uma_assistant.domain.models import (
     AssistantSettings,
     DeviceProfile,
     ExecutionTarget,
+    HallOfFameEntry,
     MultiRoundTask,
+    OwnedCharacterCard,
+    OwnedSupportCard,
+    RaceDefinition,
+    RaceSchedulePreset,
+    ScheduleEntry,
     StaminaItemRule,
     StaminaItemStock,
     StaminaRecoveryPreset,
@@ -48,6 +55,7 @@ class DesktopApp(tk.Tk):
         nav_items = [
             ("home", "总览"),
             ("tasks", "多轮任务"),
+            ("formations", "编成方案"),
             ("devices", "设备连接"),
             ("stamina", "体力道具"),
             ("library", "资料库"),
@@ -80,6 +88,7 @@ class DesktopApp(tk.Tk):
         self.pages: dict[str, tk.Frame] = {
             "home": HomePage(self.content, self),
             "tasks": TaskPage(self.content, self),
+            "formations": FormationPage(self.content, self),
             "devices": DevicePage(self.content, self),
             "stamina": StaminaPage(self.content, self),
             "library": LibraryPage(self.content, self),
@@ -489,6 +498,418 @@ class TaskPage(BasePage):
         else:
             self.preflight_label.configure(text="预检未通过", foreground=COLORS["danger"])
             messagebox.showwarning("预检未通过", "\n".join(f"· {item}" for item in result.errors), parent=self)
+
+
+class FormDialog(simpledialog.Dialog):
+    def __init__(self, parent, title: str, fields: list[tuple[str, str, str]]) -> None:
+        self.fields = fields
+        self.result: dict[str, str] = {}
+        self.variables: dict[str, tk.StringVar] = {}
+        super().__init__(parent, title)
+
+    def body(self, master):
+        for row, (key, label, default) in enumerate(self.fields):
+            ttk.Label(master, text=label).grid(row=row, column=0, sticky="w", padx=(0, 10), pady=6)
+            variable = tk.StringVar(value=default)
+            self.variables[key] = variable
+            ttk.Entry(master, textvariable=variable, width=38).grid(row=row, column=1, sticky="ew", pady=6)
+        master.grid_columnconfigure(1, weight=1)
+        return None
+
+    def validate(self) -> bool:
+        self.result = {key: variable.get().strip() for key, variable in self.variables.items()}
+        return True
+
+
+class FormationPage(BasePage):
+    def __init__(self, parent, app):
+        super().__init__(parent, app)
+        self.account_map: dict[str, str] = {}
+        self.trees: dict[str, ttk.Treeview] = {}
+        self.rows: dict[str, list] = {}
+        self.header("编成方案", "账号库存扫描、支援卡编成、种马继承与比赛日程均在编成方案中维护。")
+        bar = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        bar.pack(fill="x", pady=(0, 12))
+        ttk.Label(bar, text="账号", style="Card.TLabel").pack(side="left", padx=(14, 8), pady=10)
+        self.account_combo = ttk.Combobox(bar, state="readonly", width=30)
+        self.account_combo.pack(side="left", padx=(0, 8))
+        self.account_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_data())
+        ttk.Button(bar, text="导入账号资料包", style="Accent.TButton", command=self._import_account_package).pack(side="left", padx=8)
+        ttk.Label(bar, text="资料包可同时更新马娘卡、支援卡、殿堂马娘、比赛与日程", style="CardMuted.TLabel").pack(side="left", padx=8)
+        self.notebook = ttk.Notebook(self)
+        self.notebook.pack(fill="both", expand=True)
+        self.tab_support = tk.Frame(self.notebook, bg=COLORS["background"])
+        self.tab_inheritance = tk.Frame(self.notebook, bg=COLORS["background"])
+        self.tab_characters = tk.Frame(self.notebook, bg=COLORS["background"])
+        self.tab_races = tk.Frame(self.notebook, bg=COLORS["background"])
+        self.notebook.add(self.tab_support, text="支援卡编成")
+        self.notebook.add(self.tab_inheritance, text="种马编成")
+        self.notebook.add(self.tab_characters, text="马娘卡")
+        self.notebook.add(self.tab_races, text="比赛日程")
+        self._build_support_tab()
+        self._build_inheritance_tab()
+        self._build_characters_tab()
+        self._build_races_tab()
+
+    @staticmethod
+    def _toolbar(parent) -> tk.Frame:
+        toolbar = tk.Frame(parent, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        toolbar.pack(fill="x")
+        return toolbar
+
+    @staticmethod
+    def _tree(parent, columns: list[tuple[str, str, int]], **kwargs) -> ttk.Treeview:
+        tree = ttk.Treeview(parent, columns=[item[0] for item in columns], show="headings", **kwargs)
+        for key, label, width in columns:
+            tree.heading(key, text=label)
+            tree.column(key, width=width)
+        tree.pack(fill="both", expand=True, pady=(8, 8))
+        return tree
+
+    def _build_support_tab(self) -> None:
+        toolbar = self._toolbar(self.tab_support)
+        ttk.Button(toolbar, text="新增自身支援卡", command=self._add_support_card).pack(side="left", padx=(10, 4), pady=10)
+        ttk.Button(toolbar, text="扫描我的支援卡", command=lambda: self._scan("support_cards")).pack(side="left", padx=4)
+        ttk.Button(toolbar, text="删除选中库存", style="Danger.TButton", command=self._delete_support_card).pack(side="left", padx=4)
+        ttk.Label(toolbar, text="可多选五行后填入自身支援位", style="CardMuted.TLabel").pack(side="left", padx=10)
+        self.trees["support_cards"] = self._tree(
+            self.tab_support,
+            [("id", "卡 ID", 150), ("name", "卡名", 220), ("rarity", "稀有度", 80), ("type", "类型", 90), ("level", "等级", 70), ("lb", "突破", 70)],
+            selectmode="extended",
+            height=10,
+        )
+        form = tk.Frame(self.tab_support, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        form.pack(fill="x")
+        self.support_preset_name = tk.StringVar(value="我的支援卡编成")
+        self.support_own_ids = tk.StringVar()
+        self.support_friend_id = tk.StringVar()
+        fields = [("方案名称", self.support_preset_name, 22), ("自身五张卡 ID（逗号分隔）", self.support_own_ids, 52), ("好友位卡 ID", self.support_friend_id, 22)]
+        for label, variable, width in fields:
+            ttk.Label(form, text=label, style="Card.TLabel").pack(side="left", padx=(10, 4), pady=10)
+            ttk.Entry(form, textvariable=variable, width=width).pack(side="left")
+        ttk.Button(form, text="填入选中五卡", command=self._fill_support_ids).pack(side="left", padx=6)
+        ttk.Button(form, text="保存支援卡方案", style="Accent.TButton", command=self._save_support_formation).pack(side="left", padx=6)
+        ttk.Label(self.tab_support, text="已保存支援卡编成", style="Muted.TLabel").pack(anchor="w", pady=(8, 2))
+        self.trees["support_formations"] = self._tree(
+            self.tab_support,
+            [("id", "方案 ID", 180), ("name", "名称", 220), ("own", "自身卡", 300), ("friend", "好友位", 170)],
+            height=7,
+        )
+        ttk.Button(self.tab_support, text="删除选中支援卡方案", style="Danger.TButton", command=self._delete_support_formation).pack(anchor="w")
+
+    def _build_inheritance_tab(self) -> None:
+        toolbar = self._toolbar(self.tab_inheritance)
+        ttk.Button(toolbar, text="新增殿堂马娘", command=self._add_hall_of_fame).pack(side="left", padx=(10, 4), pady=10)
+        ttk.Button(toolbar, text="扫描殿堂马娘", command=lambda: self._scan("hall_of_fame")).pack(side="left", padx=4)
+        ttk.Button(toolbar, text="删除选中殿堂", style="Danger.TButton", command=self._delete_hall).pack(side="left", padx=4)
+        ttk.Label(toolbar, text="选择两匹父辈后保存到游戏 5×5 编成栏位", style="CardMuted.TLabel").pack(side="left", padx=10)
+        self.trees["hall_of_fame"] = self._tree(
+            self.tab_inheritance,
+            [("id", "条目 ID", 170), ("name", "马娘", 210), ("rank", "评价", 90), ("rating", "评分", 90), ("scenario", "剧本", 100)],
+            selectmode="extended",
+            height=10,
+        )
+        form = tk.Frame(self.tab_inheritance, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        form.pack(fill="x")
+        self.inherit_preset_name = tk.StringVar(value="我的种马编成")
+        self.inherit_parent_ids = tk.StringVar()
+        self.inherit_set_index = tk.StringVar(value="1")
+        self.inherit_slot_index = tk.StringVar(value="1")
+        for label, variable, width in [("方案名称", self.inherit_preset_name, 20), ("父辈条目 ID（逗号分隔）", self.inherit_parent_ids, 46), ("セット", self.inherit_set_index, 4), ("栏位", self.inherit_slot_index, 4)]:
+            ttk.Label(form, text=label, style="Card.TLabel").pack(side="left", padx=(10, 4), pady=10)
+            ttk.Entry(form, textvariable=variable, width=width).pack(side="left")
+        ttk.Button(form, text="填入选中两匹", command=self._fill_parent_ids).pack(side="left", padx=6)
+        ttk.Button(form, text="保存种马方案", style="Accent.TButton", command=self._save_inheritance_formation).pack(side="left", padx=6)
+        self.trees["inheritance_formations"] = self._tree(
+            self.tab_inheritance,
+            [("id", "方案 ID", 180), ("name", "名称", 220), ("parents", "两匹父辈", 320), ("binding", "游戏栏位", 120)],
+            height=7,
+        )
+        ttk.Button(self.tab_inheritance, text="删除选中种马方案", style="Danger.TButton", command=self._delete_inheritance_formation).pack(anchor="w")
+
+    def _build_characters_tab(self) -> None:
+        toolbar = self._toolbar(self.tab_characters)
+        ttk.Button(toolbar, text="新增马娘卡", command=self._add_character).pack(side="left", padx=(10, 4), pady=10)
+        ttk.Button(toolbar, text="扫描马娘卡库存", command=lambda: self._scan("characters")).pack(side="left", padx=4)
+        ttk.Button(toolbar, text="删除选中马娘卡", style="Danger.TButton", command=self._delete_character).pack(side="left", padx=4)
+        ttk.Label(toolbar, text="供任务选择育成马娘与服装版本；扫描前不会修改账号库存", style="CardMuted.TLabel").pack(side="left", padx=10)
+        self.trees["characters"] = self._tree(
+            self.tab_characters,
+            [("id", "马娘卡 ID", 170), ("name", "名称", 220), ("rarity", "稀有度", 80), ("variant", "服装／版本", 150), ("lb", "突破", 70)],
+            height=18,
+        )
+
+    def _build_races_tab(self) -> None:
+        toolbar = self._toolbar(self.tab_races)
+        ttk.Button(toolbar, text="新增比赛定义", command=self._add_race_definition).pack(side="left", padx=(10, 4), pady=10)
+        ttk.Button(toolbar, text="扫描游戏日程", command=lambda: self._scan("race_schedule")).pack(side="left", padx=4)
+        ttk.Button(toolbar, text="删除选中比赛", style="Danger.TButton", command=self._delete_race_definition).pack(side="left", padx=4)
+        ttk.Label(toolbar, text="比赛定义与三年日程预设分开保存", style="CardMuted.TLabel").pack(side="left", padx=10)
+        self.trees["race_definitions"] = self._tree(
+            self.tab_races,
+            [("id", "比赛 ID", 150), ("name", "名称", 200), ("grade", "级别", 70), ("venue", "赛场", 90), ("surface", "场地", 80), ("distance", "距离", 70)],
+            height=8,
+        )
+        self.trees["race_schedules"] = self._tree(
+            self.tab_races,
+            [("id", "日程 ID", 170), ("name", "名称", 210), ("slot", "マイロート", 100), ("entries", "场次数", 80), ("fingerprint", "指纹", 180)],
+            height=7,
+        )
+        form = tk.Frame(self.tab_races, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        form.pack(fill="x")
+        self.schedule_name = tk.StringVar(value="三年比赛日程")
+        self.schedule_slot = tk.StringVar(value="")
+        self.schedule_entries = tk.StringVar()
+        ttk.Label(form, text="预设名称", style="Card.TLabel").pack(side="left", padx=(10, 4), pady=10)
+        ttk.Entry(form, textvariable=self.schedule_name, width=18).pack(side="left")
+        ttk.Label(form, text="マイロート 1-8", style="Card.TLabel").pack(side="left", padx=(8, 4), pady=10)
+        ttk.Entry(form, textvariable=self.schedule_slot, width=4).pack(side="left")
+        ttk.Label(form, text="条目：年,月,first/second,race_id；分号分隔", style="Card.TLabel").pack(side="left", padx=(8, 4), pady=10)
+        ttk.Entry(form, textvariable=self.schedule_entries, width=54).pack(side="left")
+        ttk.Button(form, text="保存日程", style="Accent.TButton", command=self._save_schedule).pack(side="left", padx=6)
+        ttk.Button(self.tab_races, text="删除选中日程", style="Danger.TButton", command=self._delete_schedule).pack(anchor="w", pady=(5, 0))
+
+    def refresh(self) -> None:
+        accounts = self.service.accounts.list()
+        self.account_map = {f"{item['display_name']} · {item['account_id'][-6:]}": item["account_id"] for item in accounts}
+        self.account_combo.configure(values=list(self.account_map))
+        if self.account_map and self.account_combo.get() not in self.account_map:
+            self.account_combo.set(next(iter(self.account_map)))
+        self._refresh_data()
+
+    def _account_id(self) -> str | None:
+        return self.account_map.get(self.account_combo.get())
+
+    def _clear_and_fill(self, tree_key: str, items: list, values_factory) -> None:
+        tree = self.trees[tree_key]
+        tree.delete(*tree.get_children())
+        self.rows[tree_key] = list(items)
+        for index, item in enumerate(items):
+            tree.insert("", "end", iid=str(index), values=values_factory(item))
+
+    def _refresh_data(self) -> None:
+        account_id = self._account_id()
+        if not account_id:
+            for key in ("support_cards", "support_formations", "hall_of_fame", "inheritance_formations", "characters"):
+                self._clear_and_fill(key, [], lambda _item: ())
+        else:
+            self._clear_and_fill("support_cards", self.service.account_library.list_support_cards(account_id), lambda item: (item.card_id, item.display_name, item.rarity, item.card_type, item.level, item.limit_break))
+            self._clear_and_fill("support_formations", self.service.formations.list_support(account_id), lambda item: (item.preset_id, item.name, ",".join(item.own_card_ids), item.friend_card_id))
+            self._clear_and_fill("hall_of_fame", self.service.account_library.list_hall_of_fame(account_id), lambda item: (item.entry_id, item.display_name, item.rank, item.rating, item.scenario))
+            self._clear_and_fill("inheritance_formations", self.service.formations.list_inheritance(account_id), lambda item: (item.preset_id, item.name, ",".join(item.parent_entry_ids), f"セット{item.game_set_index} / 第{item.slot_index}栏"))
+            self._clear_and_fill("characters", self.service.account_library.list_characters(account_id), lambda item: (item.item_id, item.display_name, item.rarity, item.variant, item.limit_break))
+        definitions = self.service.races.list_definitions()
+        self._clear_and_fill("race_definitions", definitions, lambda item: (item.race_id, item.display_name, item.grade, item.venue, item.surface, item.distance))
+        schedules = self.service.races.list_schedules()
+        self._clear_and_fill("race_schedules", schedules, lambda item: (item.preset_id, item.name, item.game_binding_slot or "", len(item.entries), item.fingerprint))
+
+    def _form(self, title: str, fields: list[tuple[str, str, str]]) -> dict[str, str] | None:
+        dialog = FormDialog(self, title, fields)
+        return dialog.result or None
+
+    def _import_account_package(self) -> None:
+        account_id = self._account_id()
+        if not account_id:
+            messagebox.showwarning("没有账号", "请先创建账号。", parent=self)
+            return
+        path = filedialog.askopenfilename(title="选择账号资料包", filetypes=[("JSON", "*.json"), ("所有文件", "*.*")], parent=self)
+        if not path:
+            return
+        try:
+            preview = self.service.preview_account_library(account_id, path)
+            if not messagebox.askyesno("确认导入", f"待更新数据：\n{json.dumps(preview['incoming'], ensure_ascii=False, indent=2)}", parent=self):
+                return
+            report = self.service.import_account_library(account_id, path, confirm=True)
+        except Exception as exc:
+            messagebox.showerror("导入失败", str(exc), parent=self)
+            return
+        self._refresh_data()
+        messagebox.showinfo("导入完成", json.dumps(report, ensure_ascii=False, indent=2), parent=self)
+
+    def _add_character(self) -> None:
+        account_id = self._account_id()
+        if not account_id:
+            return
+        values = self._form("新增马娘卡", [("item_id", "马娘卡 ID（必填）", ""), ("display_name", "名称（必填）", ""), ("rarity", "稀有度", ""), ("variant", "服装／版本", ""), ("limit_break", "突破数", "0"), ("fingerprint", "视觉指纹", "")])
+        if not values:
+            return
+        try:
+            if not values["item_id"] or not values["display_name"]:
+                raise ValueError("ID 和名称不能为空")
+            self.service.account_library.upsert_character(OwnedCharacterCard(account_id, values["item_id"], values["display_name"], values["rarity"], values["variant"], int(values["limit_break"] or "0"), values["fingerprint"]))
+        except Exception as exc:
+            messagebox.showerror("保存失败", str(exc), parent=self)
+            return
+        self._refresh_data()
+
+    def _add_support_card(self) -> None:
+        account_id = self._account_id()
+        if not account_id:
+            return
+        values = self._form("新增支援卡", [("card_id", "卡 ID（必填）", ""), ("display_name", "卡名（必填）", ""), ("rarity", "稀有度", "SSR"), ("card_type", "类型", ""), ("level", "等级", "1"), ("limit_break", "突破数", "0"), ("fingerprint", "视觉指纹", "")])
+        if not values:
+            return
+        try:
+            if not values["card_id"] or not values["display_name"]:
+                raise ValueError("卡 ID 和卡名不能为空")
+            self.service.account_library.upsert_support_card(OwnedSupportCard(account_id, values["card_id"], values["display_name"], values["rarity"], values["card_type"], int(values["level"] or "0"), int(values["limit_break"] or "0"), values["fingerprint"]))
+        except Exception as exc:
+            messagebox.showerror("保存失败", str(exc), parent=self)
+            return
+        self._refresh_data()
+
+    def _add_hall_of_fame(self) -> None:
+        account_id = self._account_id()
+        if not account_id:
+            return
+        values = self._form("新增殿堂马娘", [("entry_id", "条目 ID（必填）", ""), ("display_name", "马娘名称（必填）", ""), ("variant", "服装／版本", ""), ("rank", "评价等级", ""), ("rating", "评价点", "0"), ("scenario", "剧本", ""), ("parent_names", "两匹父辈（逗号分隔）", ""), ("fingerprint", "视觉指纹", "")])
+        if not values:
+            return
+        try:
+            if not values["entry_id"] or not values["display_name"]:
+                raise ValueError("条目 ID 和马娘名称不能为空")
+            parents = [item.strip() for item in values["parent_names"].split(",") if item.strip()]
+            self.service.account_library.upsert_hall_of_fame(HallOfFameEntry(account_id, values["entry_id"], values["display_name"], values["variant"], values["rank"], int(values["rating"] or "0"), values["scenario"], parents, fingerprint=values["fingerprint"]))
+        except Exception as exc:
+            messagebox.showerror("保存失败", str(exc), parent=self)
+            return
+        self._refresh_data()
+
+    def _add_race_definition(self) -> None:
+        values = self._form("新增比赛定义", [("race_id", "比赛 ID（必填）", ""), ("display_name", "比赛名称（必填）", ""), ("grade", "GⅠ/GⅡ/GⅢ/OP", ""), ("venue", "赛场", ""), ("surface", "草地／泥地", ""), ("distance", "距离", "0"), ("direction", "方向", ""), ("fan_count", "粉丝数", "0"), ("aptitudes", "适性标签（逗号分隔）", "")])
+        if not values:
+            return
+        try:
+            if not values["race_id"] or not values["display_name"]:
+                raise ValueError("比赛 ID 和名称不能为空")
+            aptitudes = [item.strip() for item in values["aptitudes"].split(",") if item.strip()]
+            self.service.races.upsert_definition(RaceDefinition(values["race_id"], values["display_name"], values["grade"], values["venue"], values["surface"], int(values["distance"] or "0"), values["direction"], int(values["fan_count"] or "0"), aptitudes))
+        except Exception as exc:
+            messagebox.showerror("保存失败", str(exc), parent=self)
+            return
+        self._refresh_data()
+
+    def _fill_support_ids(self) -> None:
+        selected = self.trees["support_cards"].selection()
+        cards = [self.rows["support_cards"][int(index)] for index in selected]
+        if len(cards) != 5:
+            messagebox.showwarning("需要五张卡", "请在库存列表中准确选择五张自身支援卡。", parent=self)
+            return
+        self.support_own_ids.set(",".join(item.card_id for item in cards))
+
+    def _fill_parent_ids(self) -> None:
+        selected = self.trees["hall_of_fame"].selection()
+        entries = [self.rows["hall_of_fame"][int(index)] for index in selected]
+        if len(entries) != 2:
+            messagebox.showwarning("需要两匹父辈", "请在殿堂列表中准确选择两匹父辈。", parent=self)
+            return
+        self.inherit_parent_ids.set(",".join(item.entry_id for item in entries))
+
+    def _save_support_formation(self) -> None:
+        account_id = self._account_id()
+        if not account_id:
+            return
+        own = [item.strip() for item in self.support_own_ids.get().split(",") if item.strip()]
+        friend = self.support_friend_id.get().strip()
+        if len(own) != 5 or not friend:
+            messagebox.showwarning("编成不完整", "需要五张自身支援卡和一个好友位。", parent=self)
+            return
+        preset = SupportFormationPreset(f"support_{uuid.uuid4().hex[:12]}", account_id, self.support_preset_name.get().strip() or "支援卡编成", own, friend)
+        self.service.formations.save_support(preset)
+        self._refresh_data()
+
+    def _save_inheritance_formation(self) -> None:
+        account_id = self._account_id()
+        if not account_id:
+            return
+        parents = [item.strip() for item in self.inherit_parent_ids.get().split(",") if item.strip()]
+        if len(parents) != 2:
+            messagebox.showwarning("继承不完整", "需要选择两匹父辈。", parent=self)
+            return
+        try:
+            set_index = int(self.inherit_set_index.get())
+            slot_index = int(self.inherit_slot_index.get())
+            if set_index not in range(1, 6) or slot_index not in range(1, 6):
+                raise ValueError("セット和栏位必须在 1-5 之间")
+        except ValueError as exc:
+            messagebox.showerror("栏位无效", str(exc), parent=self)
+            return
+        preset = InheritanceFormationPreset(f"inherit_{uuid.uuid4().hex[:12]}", account_id, self.inherit_preset_name.get().strip() or "种马编成", parents, set_index, slot_index)
+        self.service.formations.save_inheritance(preset)
+        self._refresh_data()
+
+    def _save_schedule(self) -> None:
+        entries: list[ScheduleEntry] = []
+        try:
+            for chunk in [item.strip() for item in self.schedule_entries.get().split(";") if item.strip()]:
+                parts = [item.strip() for item in chunk.split(",")]
+                if len(parts) != 4:
+                    raise ValueError(f"条目格式错误：{chunk}")
+                year, month = int(parts[0]), int(parts[1])
+                half = {"first": "first", "second": "second", "前半": "first", "后半": "second"}.get(parts[2])
+                if not half or year not in (1, 2, 3) or month not in range(1, 13):
+                    raise ValueError(f"年月或前半／后半无效：{chunk}")
+                entries.append(ScheduleEntry(year, month, half, parts[3]))
+            slot_text = self.schedule_slot.get().strip()
+            slot = int(slot_text) if slot_text else None
+            if slot is not None and slot not in range(1, 9):
+                raise ValueError("マイロート栏位必须在 1-8 之间")
+        except ValueError as exc:
+            messagebox.showerror("日程无效", str(exc), parent=self)
+            return
+        preset = RaceSchedulePreset(f"schedule_{uuid.uuid4().hex[:12]}", self.schedule_name.get().strip() or "比赛日程", entries, slot)
+        self.service.races.save_schedule(preset)
+        self._refresh_data()
+
+    def _delete_selected(self, tree_key: str, delete_callback) -> None:
+        selection = self.trees[tree_key].selection()
+        if not selection:
+            messagebox.showinfo("选择条目", "请先选择一个条目。", parent=self)
+            return
+        item = self.rows[tree_key][int(selection[0])]
+        delete_callback(item)
+        self._refresh_data()
+
+    def _delete_support_card(self) -> None:
+        account_id = self._account_id()
+        if account_id:
+            self._delete_selected("support_cards", lambda item: self.service.account_library.delete_support_card(account_id, item.card_id))
+
+    def _delete_hall(self) -> None:
+        account_id = self._account_id()
+        if account_id:
+            self._delete_selected("hall_of_fame", lambda item: self.service.account_library.delete_hall_of_fame(account_id, item.entry_id))
+
+    def _delete_character(self) -> None:
+        account_id = self._account_id()
+        if account_id:
+            self._delete_selected("characters", lambda item: self.service.account_library.delete_character(account_id, item.item_id))
+
+    def _delete_support_formation(self) -> None:
+        self._delete_selected("support_formations", lambda item: self.service.formations.delete_support(item.preset_id))
+
+    def _delete_inheritance_formation(self) -> None:
+        self._delete_selected("inheritance_formations", lambda item: self.service.formations.delete_inheritance(item.preset_id))
+
+    def _delete_race_definition(self) -> None:
+        self._delete_selected("race_definitions", lambda item: self.service.races.delete_definition(item.race_id))
+
+    def _delete_schedule(self) -> None:
+        self._delete_selected("race_schedules", lambda item: self.service.races.delete_schedule(item.preset_id))
+
+    def _scan(self, scan_type: str) -> None:
+        account_id = self._account_id()
+        if not account_id:
+            messagebox.showwarning("没有账号", "请先创建并选择账号。", parent=self)
+            return
+        result = self.service.scan_account_library(scan_type, account_id)
+        details = "\n".join(f"· {item}" for item in result.errors)
+        message = result.message + (f"\n\n{details}" if details else "")
+        if result.status == "completed":
+            messagebox.showinfo("扫描完成", message, parent=self)
+            self._refresh_data()
+        else:
+            messagebox.showwarning("扫描暂停", message, parent=self)
 
 
 class DevicePage(BasePage):

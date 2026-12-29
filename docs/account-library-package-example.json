@@ -1,0 +1,66 @@
+{
+  "package_version": "example-1",
+  "characters": [
+    {
+      "item_id": "character_example_001",
+      "display_name": "示例马娘",
+      "rarity": "SSR",
+      "variant": "通常",
+      "limit_break": 4,
+      "fingerprint": "visual-fingerprint-placeholder"
+    }
+  ],
+  "support_cards": [
+    {
+      "card_id": "support_example_001",
+      "display_name": "示例支援卡",
+      "rarity": "SSR",
+      "card_type": "速度",
+      "level": 50,
+      "limit_break": 4,
+      "fingerprint": "visual-fingerprint-placeholder"
+    }
+  ],
+  "hall_of_fame": [
+    {
+      "entry_id": "hall_example_001",
+      "display_name": "示例殿堂马娘",
+      "variant": "通常",
+      "rank": "UD",
+      "rating": 18000,
+      "scenario": "示例剧本",
+      "parent_names": ["父辈一", "父辈二"],
+      "factors": [],
+      "fingerprint": "visual-fingerprint-placeholder"
+    }
+  ],
+  "race_definitions": [
+    {
+      "race_id": "race_example_001",
+      "display_name": "示例比赛",
+      "grade": "GⅠ",
+      "venue": "东京",
+      "surface": "草地",
+      "distance": 2400,
+      "direction": "左",
+      "fan_count": 30000,
+      "aptitudes": ["中距离"]
+    }
+  ],
+  "race_schedules": [
+    {
+      "preset_id": "schedule_example_001",
+      "name": "示例三年比赛日程",
+      "game_binding_slot": 1,
+      "auto_call_required": true,
+      "entries": [
+        {
+          "career_year": 2,
+          "month": 6,
+          "half": "first",
+          "race_id": "race_example_001"
+        }
+      ]
+    }
+  ]
+}

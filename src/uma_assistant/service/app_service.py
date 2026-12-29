@@ -5,11 +5,15 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from uma_assistant.data.account_library import AccountLibraryPackage, load_account_library_package
 from uma_assistant.data.catalog import CatalogPackage, CatalogService, load_catalog_package
 from uma_assistant.data.database import Database
 from uma_assistant.data.repositories import (
     AccountRepository,
+    AccountLibraryRepository,
     DeviceProfileRepository,
+    FormationRepository,
+    RaceRepository,
     RunRepository,
     SettingsRepository,
     StaminaInventoryRepository,
@@ -25,6 +29,7 @@ from uma_assistant.domain.models import (
     DeviceProfile,
     ExecutionTarget,
     MultiRoundTask,
+    ScanResult,
     StaminaItemStock,
 )
 from uma_assistant.runtime.event_log import EventLog
@@ -56,12 +61,16 @@ class AppService:
         self.event_log = EventLog(self.paths.logs_dir / "events.jsonl")
         self.settings_repo = SettingsRepository(self.database)
         self.accounts = AccountRepository(self.database)
+        self.account_library = AccountLibraryRepository(self.database)
+        self.races = RaceRepository(self.database)
+        self.formations = FormationRepository(self.database)
         self.device_profiles = DeviceProfileRepository(self.database)
         self.tasks = TaskRepository(self.database)
         self.runs = RunRepository(self.database)
         self.stamina_inventory = StaminaInventoryRepository(self.database)
         self.stamina_usage = StaminaUsageRepository(self.database)
         self.catalog = CatalogService(self.database)
+        self.library_scanners: dict[str, Any] = {}
         self.stamina_workflow = StaminaWorkflow(self.stamina_inventory, self.stamina_usage)
         self._seed_bundled_catalog(bundled_catalog_path)
 
@@ -240,6 +249,79 @@ class AppService:
 
     def add_stamina_item(self, item: StaminaItemStock) -> None:
         self.stamina_inventory.upsert(item)
+
+    def _account_exists(self, account_id: str) -> bool:
+        return any(item["account_id"] == account_id for item in self.accounts.list())
+
+    def preview_account_library(self, account_id: str, path: str | Path) -> dict[str, Any]:
+        if not self._account_exists(account_id):
+            raise ValueError("账号不存在")
+        package = load_account_library_package(path, account_id)
+        return {
+            "package_version": package.package_version,
+            "incoming": package.counts(),
+            "existing": {
+                "characters": len(self.account_library.list_characters(account_id)),
+                "support_cards": len(self.account_library.list_support_cards(account_id)),
+                "hall_of_fame": len(self.account_library.list_hall_of_fame(account_id)),
+                "race_definitions": len(self.races.list_definitions()),
+                "race_schedules": len(self.races.list_schedules()),
+            },
+        }
+
+    def import_account_library(self, account_id: str, path: str | Path, *, confirm: bool = False) -> dict[str, Any]:
+        if not self._account_exists(account_id):
+            raise ValueError("账号不存在")
+        package = load_account_library_package(path, account_id)
+        if not confirm:
+            raise ValueError("账号资料包必须先预览并确认导入")
+        for item in package.characters:
+            self.account_library.upsert_character(item)
+        for item in package.support_cards:
+            self.account_library.upsert_support_card(item)
+        for item in package.hall_of_fame:
+            self.account_library.upsert_hall_of_fame(item)
+        for race in package.race_definitions:
+            self.races.upsert_definition(race)
+        for schedule in package.race_schedules:
+            self.races.save_schedule(schedule)
+        report = {"account_id": account_id, "package_version": package.package_version, **package.counts()}
+        self.event_log.write("account_library.imported", "账号资料包已导入", **report)
+        return report
+
+    def scan_account_library(self, scan_type: str, account_id: str) -> ScanResult:
+        supported_types = {"characters", "support_cards", "hall_of_fame", "race_schedule"}
+        if scan_type not in supported_types:
+            raise ValueError(f"不支持的账号资料扫描类型：{scan_type}")
+        if not self._account_exists(account_id):
+            raise ValueError("账号不存在")
+        settings = self.settings()
+        errors: list[str] = []
+        if not settings.startup_backend_id:
+            errors.append("未配置启动平台")
+        else:
+            descriptor = self.registry.get(settings.startup_backend_id).descriptor
+            if descriptor.backend_status is not BackendStatus.AVAILABLE:
+                errors.append(f"{descriptor.display_name} 接口待接入")
+        if not settings.startup_device_id:
+            errors.append("未选择启动设备")
+        scanner = self.library_scanners.get(scan_type)
+        if scanner is None:
+            errors.append("该页面扫描适配器与识别模板尚未标定")
+        if errors:
+            result = ScanResult(scan_type, "paused", "扫描已暂停，未执行任何游戏点击", errors)
+        else:
+            value = scanner(account_id=account_id, backend_id=settings.startup_backend_id, device_id=settings.startup_device_id)
+            result = value if isinstance(value, ScanResult) else ScanResult(scan_type, "completed", "扫描完成")
+        self.event_log.write(
+            "account_library.scan",
+            result.message,
+            account_id=account_id,
+            scan_type=scan_type,
+            status=result.status,
+            errors=result.errors,
+        )
+        return result
 
     def import_catalog_package(self, path: str | Path, *, confirm: bool = False):
         package: CatalogPackage = load_catalog_package(path)

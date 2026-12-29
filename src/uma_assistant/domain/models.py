@@ -157,3 +157,114 @@ class AssistantSettings:
     max_wait_seconds: int = 60
     screenshot_retention_days: int = 7
     log_retention_days: int = 7
+
+
+@dataclass(slots=True)
+class OwnedCharacterCard:
+    account_id: str
+    item_id: str
+    display_name: str
+    rarity: str = ""
+    variant: str = ""
+    limit_break: int = 0
+    fingerprint: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+    updated_at: datetime = field(default_factory=utc_now)
+
+
+@dataclass(slots=True)
+class OwnedSupportCard:
+    account_id: str
+    card_id: str
+    display_name: str
+    rarity: str = ""
+    card_type: str = ""
+    level: int = 0
+    limit_break: int = 0
+    fingerprint: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+    updated_at: datetime = field(default_factory=utc_now)
+
+
+@dataclass(slots=True)
+class HallOfFameEntry:
+    account_id: str
+    entry_id: str
+    display_name: str
+    variant: str = ""
+    rank: str = ""
+    rating: int = 0
+    scenario: str = ""
+    parent_names: list[str] = field(default_factory=list)
+    factors: list[dict[str, Any]] = field(default_factory=list)
+    fingerprint: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+    recorded_at: datetime = field(default_factory=utc_now)
+
+
+@dataclass(slots=True)
+class RaceDefinition:
+    race_id: str
+    display_name: str
+    grade: str = ""
+    venue: str = ""
+    surface: str = ""
+    distance: int = 0
+    direction: str = ""
+    fan_count: int = 0
+    aptitudes: list[str] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class ScheduleEntry:
+    career_year: int
+    month: int
+    half: str
+    race_id: str
+
+
+@dataclass(slots=True)
+class RaceSchedulePreset:
+    preset_id: str
+    name: str
+    entries: list[ScheduleEntry] = field(default_factory=list)
+    game_binding_slot: int | None = None
+    auto_call_required: bool = True
+    fingerprint: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+    updated_at: datetime = field(default_factory=utc_now)
+
+
+@dataclass(slots=True)
+class SupportFormationPreset:
+    preset_id: str
+    account_id: str
+    name: str
+    own_card_ids: list[str] = field(default_factory=list)
+    friend_card_id: str = ""
+    fingerprint: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+    updated_at: datetime = field(default_factory=utc_now)
+
+
+@dataclass(slots=True)
+class InheritanceFormationPreset:
+    preset_id: str
+    account_id: str
+    name: str
+    parent_entry_ids: list[str] = field(default_factory=list)
+    game_set_index: int = 1
+    slot_index: int = 1
+    fingerprint: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+    updated_at: datetime = field(default_factory=utc_now)
+
+
+@dataclass(slots=True)
+class ScanResult:
+    scan_type: str
+    status: str
+    message: str
+    errors: list[str] = field(default_factory=list)
+    details: dict[str, Any] = field(default_factory=dict)
