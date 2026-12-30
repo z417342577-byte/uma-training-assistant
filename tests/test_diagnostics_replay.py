@@ -79,7 +79,7 @@ class DiagnosticsAndReplayTests(unittest.TestCase):
             def recognize(self, image_path, *, language="ja", crop=None, scale=1.0):
                 texts = {
                     1: ["固有ホーナス", "サポト効果", "閉じる"],
-                    2: ["プロフィール", "トレーナーID", "728 980 148"],
+                    2: ["プロフィール", "トレーナーID", "123 456 789"],
                 }
                 return OcrResult(language, 1881, 1058, [OcrLine(text) for text in texts[1 if image_path.name.endswith("001.png") else 2]])
 

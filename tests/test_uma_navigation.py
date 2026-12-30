@@ -26,7 +26,7 @@ class UmaPageClassifierTests(unittest.TestCase):
         )
         self.assertTrue(is_support_detail_text("固有ホーナス サポト効果 閉じる"))
         self.assertEqual(
-            classify_uma_page("プロフィール トレーナーID 728 980 148"),
+            classify_uma_page("プロフィール トレーナーID 123 456 789"),
             "profile",
         )
         self.assertEqual(classify_uma_page("ウマ娘名鑑 1コマ 全国興行 強化編成"), "home_menu")

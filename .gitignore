@@ -10,6 +10,7 @@ __pycache__/
 .coverage
 htmlcov/
 .tmp_tests/
+/.tmp*
 
 /build/
 /dist/

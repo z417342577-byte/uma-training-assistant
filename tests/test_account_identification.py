@@ -26,11 +26,11 @@ class AccountIdentificationTests(unittest.TestCase):
         self.service.save_task(task)
         loaded = self.service.tasks.get("task_unbound")
         self.assertIsNone(loaded.account_id)
-        result, bound = self.service.identify_and_bind_task("task_unbound", "728 980 148", "测试训练员")
+        result, bound = self.service.identify_and_bind_task("task_unbound", "123 456 789", "测试训练员")
         self.assertEqual(result.status, "created")
-        self.assertEqual(result.trainer_id, "728980148")
+        self.assertEqual(result.trainer_id, "123456789")
         self.assertEqual(bound.account_id, result.account_id)
-        account = self.service.accounts.find_by_trainer_id("728980148")
+        account = self.service.accounts.find_by_trainer_id("123456789")
         self.assertEqual(account["trainer_name"], "测试训练员")
 
     def test_account_can_be_registered_without_any_task(self) -> None:
@@ -42,22 +42,22 @@ class AccountIdentificationTests(unittest.TestCase):
         self.assertEqual(current["trainer_id"], "987654321")
 
     def test_same_trainer_id_and_nickname_matches_existing_account(self) -> None:
-        first = self.service.identify_account("728980148", "测试训练员")
-        second = self.service.identify_account("728 980 148", "测试训练员")
+        first = self.service.identify_account("123456789", "测试训练员")
+        second = self.service.identify_account("123 456 789", "测试训练员")
         self.assertEqual(first.status, "created")
         self.assertEqual(second.status, "matched")
         self.assertEqual(first.account_id, second.account_id)
         self.assertEqual(len(self.service.accounts.list()), 1)
 
     def test_existing_trainer_id_with_different_nickname_requires_confirmation(self) -> None:
-        first = self.service.identify_account("728980148", "旧昵称")
-        mismatch = self.service.identify_account("728980148", "新昵称")
+        first = self.service.identify_account("123456789", "旧昵称")
+        mismatch = self.service.identify_account("123456789", "新昵称")
         self.assertEqual(first.status, "created")
         self.assertEqual(mismatch.status, "confirmation_required")
         self.assertTrue(mismatch.requires_confirmation)
-        confirmed = self.service.identify_account("728980148", "新昵称", confirm_mismatch=True)
+        confirmed = self.service.identify_account("123456789", "新昵称", confirm_mismatch=True)
         self.assertEqual(confirmed.status, "matched")
-        self.assertEqual(self.service.accounts.find_by_trainer_id("728980148")["trainer_name"], "新昵称")
+        self.assertEqual(self.service.accounts.find_by_trainer_id("123456789")["trainer_name"], "新昵称")
 
     def test_old_database_is_migrated_for_nullable_task_account_and_trainer_columns(self) -> None:
         legacy_path = self.root / "legacy.sqlite3"

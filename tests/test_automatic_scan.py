@@ -45,7 +45,7 @@ class AutomaticSupportScanTests(unittest.TestCase):
 
             def goto_profile(self):
                 events.append("profile")
-                return ObservedPage("profile", "プロフィール 728980148", "profile.png")
+                return ObservedPage("profile", "プロフィール 123456789", "profile.png")
 
             def goto_support_list(self):
                 events.append("support_list")
@@ -55,7 +55,7 @@ class AutomaticSupportScanTests(unittest.TestCase):
             def read(self, image_path):
                 return ProfileReadResult(
                     "profile",
-                    "728980148",
+                    "123456789",
                     "测试训练员",
                     0.99,
                     str(image_path),
@@ -88,16 +88,16 @@ class AutomaticSupportScanTests(unittest.TestCase):
             result = self.service.run_automatic_support_card_scan()
 
         self.assertEqual(events, ["profile", "support_list", "scan"])
-        self.assertEqual(scanned, ["trainer_728980148"])
-        self.assertEqual(result.account_id, "trainer_728980148")
-        self.assertEqual(self.service.current_account()["trainer_id"], "728980148")
+        self.assertEqual(scanned, ["trainer_123456789"])
+        self.assertEqual(result.account_id, "trainer_123456789")
+        self.assertEqual(self.service.current_account()["trainer_id"], "123456789")
 
     def _profile_reader(self):
         class FakeReader:
             def read(self, image_path):
                 return ProfileReadResult(
                     "profile",
-                    "728980148",
+                    "123456789",
                     "测试训练员",
                     0.99,
                     str(image_path),
@@ -123,7 +123,7 @@ class AutomaticSupportScanTests(unittest.TestCase):
 
             def goto_profile(self):
                 events.append("profile")
-                return ObservedPage("profile", "プロフィール 728980148", "profile.png")
+                return ObservedPage("profile", "プロフィール 123456789", "profile.png")
 
             def goto_character_list(self):
                 events.append("character_list")
@@ -172,7 +172,7 @@ class AutomaticSupportScanTests(unittest.TestCase):
 
             def goto_profile(self):
                 events.append("profile")
-                return ObservedPage("profile", "プロフィール 728980148", "profile.png")
+                return ObservedPage("profile", "プロフィール 123456789", "profile.png")
 
             def goto_hall_list(self):
                 events.append("hall_list")
