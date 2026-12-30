@@ -6,7 +6,7 @@
 
 ## 当前状态
 
-当前版本为 `0.1.0` 开发版，已经具备可运行的核心工程：
+当前版本为 `0.1.1` 开发版，已经具备可运行的核心工程：
 
 - SQLite 账号隔离、任务版本、体力库存、目录版本、审计事件与 `pending → committed` 运行记录。
 - 可插拔 `DeviceBackend` 注册表及能力模型。
@@ -31,7 +31,7 @@
 
 按方案章节逐项核对的结果见 [docs/v0.3-conformance.md](docs/v0.3-conformance.md)。该矩阵区分已实现、部分实现、接口预留和未实现，并列出每项对应的源码位置。
 
-本工作区已通过便携构建脚本生成 `release/` 下的未签名引导 EXE、安装 EXE、卸载内嵌资源、85.0 MB 运行时包、发布清单和 SHA-256；已在隔离目录完成安装、运行环境下载校验、切换、账户创建和卸载的端到端验收。
+本工作区已通过便携构建脚本生成 `release/` 下的未签名引导 EXE、安装 EXE、卸载内嵌资源、约 200 MB 运行时包（含 427 张支援卡图像和 278 张马娘头像）、发布清单、版本说明和 SHA-256；已在隔离目录完成安装、运行环境下载校验、切换、账户创建和卸载的端到端验收。
 
 ## 平台状态
 
@@ -119,29 +119,29 @@ $env:PYTHONPATH = "$PWD\src"
 
 ```powershell
 .\scripts\build_release.ps1 `
-  -Version 0.1.0 `
-  -BaseUrl "https://github.com/OWNER/REPO/releases/download/v0.1.0" `
-  -ManifestUrl "https://github.com/OWNER/REPO/releases/download/v0.1.0/release-manifest.json"
+  -Version 0.1.1 `
+  -BaseUrl "https://github.com/z417342577-byte/uma-training-assistant/releases/download/v0.1.1" `
+  -ManifestUrl "https://github.com/z417342577-byte/uma-training-assistant/releases/download/v0.1.1/release-manifest.json"
 ```
 
 构建结果包括：
 
 - `dist/bootstrap/uma-bootstrap.exe`：轻量引导程序。
 - `dist/uma_assistant/uma-assistant.exe`：完整应用目录。
-- `release/app-runtime-0.1.0.zip`：运行时组件包。
+- `release/app-runtime-0.1.1.zip`：运行时组件包。
 - `release/release-manifest.json`：下载与校验清单。
 - `release/SHA256SUMS.txt`：发布校验和。
-- `release/UmaTrainingAssistant-Setup-0.1.0-x64.exe`：NSIS 安装器，需安装 NSIS 并配置正式下载地址后构建。
+- `release/UmaTrainingAssistant-Setup-0.1.1-x64.exe`：NSIS 安装器，需安装 NSIS 并配置正式下载地址后构建。
 
 正式公开版本还应配置 Authenticode 签名。未签名安装包可能触发 Windows SmartScreen 提示。
 
 在只有 Windows .NET Framework 编译器与一份 CPython 3.10 运行时目录的机器上，也可生成可直接下载的便携运行时包和原生 C# 安装器：
 
 ```powershell
-.\scripts\build_portable_release.ps1 -PythonHome "C:\Path\To\Python310" -Version "0.1.0"
+.\scripts\build_portable_release.ps1 -PythonHome "C:\Path\To\Python310" -Version "0.1.1"
 ```
 
-该路径会把 Python 运行时、应用源码、清单、引导程序、安装程序和卸载程序写入 `release/`。正式发布前仍需把清单中的默认下载地址替换为实际 GitHub Releases 地址并完成代码签名。
+该路径会把 Python 运行时、应用源码、清单、引导程序、安装程序和卸载程序写入 `release/`，并复制本版本的 `README.md` 与 `RELEASE_NOTES.md`。默认下载地址已经指向本仓库的 GitHub Releases；正式公开分发前仍需完成 Authenticode 代码签名。
 
 ## 数据与安全
 
@@ -160,11 +160,11 @@ $env:PYTHONPATH = "$PWD\src"
 
 账号数据不会跨账号混用。真实游戏账号密码、验证码、Cookie 和截图不要提交到仓库。
 
-资料库扫描的视觉大模型在“助手设置”中配置提供商、OpenAI 兼容地址、模型名和 API Key。API Key 优先使用 Windows DPAPI 本机加密存储，并以环境变量作为备用；不写入数据库、日志或源码。马娘卡／殿堂列表仍按只读列表截图、模型提取、滚动去重后预览确认；支援卡扫描已改为自动确认账号和自动导航，最终仍由用户预览确认后导入；所有扫描都不会点击“決定”或修改编成。
+资料库扫描的视觉大模型在“助手设置”中配置提供商、OpenAI 兼容地址、模型名和 API Key。API Key 优先使用 Windows DPAPI 本机加密存储，并以环境变量作为备用；不写入数据库、日志或源码。三类库存扫描都会自动确认账号并导航到目标列表；育成马娘会在左侧网格内向上拖动列表，逐页截图并与本地 278 张头像目录做 ORB 特征比对，不调用视觉模型；殿堂马娘进入“継承”页读取因子并用顶部箭头逐只切换；所有扫描最终仍由用户预览确认后导入，不会点击“決定”或修改编成。开启“自动将育成任务完成的种马扫描后加入当前账户殿堂马娘库”后，育成任务完成时会直接在元因子选择后的马娘详细界面登记新种马；若该弹窗已被关闭，程序会在结算页点击“詳細”，并在详情弹窗中切换到“継承”页后继续扫描。
 
 支援卡选择页本身不显示卡名，只显示卡面、类型图标、稀有度和突破菱形，因此网格页不再用模型猜测卡名；卡牌详情弹窗才是卡名和属性的可靠来源。
 
-支援卡扫描点击后不再弹出开始确认框，也不要求用户预先登记账号或把游戏停在列表顶部。程序先按已标定的页面标题和按钮自动关闭详情／列表层、返回首页，打开右侧菜单进入个人资料页，用 Windows OCR 读取训练员 ID 与昵称并匹配或创建当前账号；随后重新回到首页，依次进入强化编成、支援卡、支援卡一览。导航中单次画面未识别或点击未生效会重新观察并重试，连续多次仍无法完成才停止。进入列表后逐张点击详情读取卡名、类型、稀有度与突破，重复即结束并点击 `閉じる`。
+支援卡、育成马娘和殿堂扫描点击后都不再弹出开始确认框，也不要求用户预先登记账号或把游戏停在列表顶部。程序先自动返回首页、打开个人资料页，用 Windows OCR 读取训练员 ID 与昵称并匹配或创建当前账号，再分别导航到支援卡一览、育成马娘一览或殿堂入りウマ娘一览。支援卡逐张读取详情；育成马娘通过本地头像目录比对识别本名与皮肤；殿堂马娘点击最新一条、切到“継承”页读取因子并通过顶部箭头切换。导航中单次画面未识别或点击未生效会重新观察并重试，连续多次仍无法完成才停止。
 
 视觉模型请求启用 `response_format: json_object`，客户端同时支持代码块和夹带说明文字的 JSON 提取；单张详情卡遇到网络失败、非 JSON 或结构无效会原位重试，仍失败时记录警告并继续下一张，只有连续失败达到阈值才结束扫描。设置页的“最大输出 tokens”默认 1600，适用于会先输出 `reasoning_content` 的推理模型；如果响应 `finish_reason=length`，日志会明确记录截断，单卡重试会把上限临时提高到最多 4096。扫描结果与警告最终显示在导入确认框中，用户可以保留部分结果或取消导入。
 

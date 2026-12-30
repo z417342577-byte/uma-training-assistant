@@ -39,7 +39,7 @@ namespace UmaAssistant.Bootstrap
 
     internal static class Program
     {
-        private const string DefaultManifestUrl = "https://github.com/OWNER/REPO/releases/download/v0.1.0/release-manifest.json";
+        private const string DefaultManifestUrl = "https://github.com/z417342577-byte/uma-training-assistant/releases/download/v0.1.1/release-manifest.json";
 
         private static int Main(string[] args)
         {
