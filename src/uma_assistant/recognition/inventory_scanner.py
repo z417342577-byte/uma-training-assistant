@@ -51,6 +51,8 @@ SUPPORT_NEXT_ARROW_TARGET = NormalizedPoint(0.429, 0.201)
 SUPPORT_DETAIL_CLOSE_TARGET = NormalizedPoint(0.276, 0.923)
 SUPPORT_DETAIL_CROP = (0.115, 0.04, 0.36, 0.90)
 SUPPORT_DETAIL_ART_CROP = (0.14, 0.11, 0.105, 0.21)
+SUPPORT_CARD_FINGERPRINT_HINT_MIN_SIMILARITY = 0.90
+SUPPORT_CARD_REUSE_MIN_SIMILARITY = 0.95
 HALL_FIRST_CARD_TARGET = NormalizedPoint(0.17, 0.18)
 HALL_INHERITANCE_TAB_TARGET = NormalizedPoint(0.288, 0.448)
 HALL_NEXT_ARROW_TARGET = NormalizedPoint(0.432, 0.347)
@@ -78,6 +80,7 @@ class InventoryScanResult:
     screenshots: list[str] = field(default_factory=list)
     started_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     finished_at: str = ""
+    reused_existing: list[dict[str, Any]] = field(default_factory=list)
 
 
 class InventoryScanError(RuntimeError):
@@ -121,6 +124,7 @@ class VisionInventoryScanner:
         self.control = control
         self.fingerprint_index = fingerprint_index
         self.character_avatar_matcher = character_avatar_matcher
+        self._session_support_fingerprints: dict[tuple[str, str], dict[str, Any]] = {}
         self.display_mode = normalize_display_mode(display_mode)
         self.max_tokens = min(8192, max(256, int(max_tokens)))
         if self.display_mode == "portrait" and self.ui_pack is None:
@@ -171,6 +175,40 @@ class VisionInventoryScanner:
             min(max(point.x, x + margin_x), x + width - margin_x),
             min(max(point.y, y + margin_y), y + height - margin_y),
         )
+
+    @staticmethod
+    def _character_owned_separator_y(
+        bgr,
+        box: tuple[float, float, float, float],
+    ) -> int | None:
+        """Return the top pixel row of the owned/unowned green separator."""
+        height, width = bgr.shape[:2]
+        box_x, box_y, box_width, box_height = box
+        left = max(0, int(round(box_x * width)))
+        right = min(width, int(round((box_x + box_width) * width)))
+        top = max(0, int(round(box_y * height)))
+        bottom = min(height, int(round((box_y + box_height) * height)))
+        if right <= left or bottom <= top:
+            return None
+        region = bgr[top:bottom, left:right].astype(float)
+        blue = region[:, :, 0]
+        green = region[:, :, 1]
+        red = region[:, :, 2]
+        green_mask = (green > red * 1.25) & (green > blue * 1.15) & (green > 105)
+        ratios = green_mask.mean(axis=1)
+        minimum_run = max(3, int(round(height * 0.003)))
+        run_start: int | None = None
+        for index, ratio in enumerate(ratios):
+            if ratio >= 0.50:
+                if run_start is None:
+                    run_start = index
+                continue
+            if run_start is not None and index - run_start >= minimum_run:
+                return top + run_start
+            run_start = None
+        if run_start is not None and len(ratios) - run_start >= minimum_run:
+            return top + run_start
+        return None
 
     def _click(self, backend, name: str, default: tuple[float, float], label: str, expected_page: str = "") -> None:
         point = self._point(name, default)
@@ -461,44 +499,84 @@ class VisionInventoryScanner:
             page_changed = None if not previous_grid_hash else grid_hash != previous_grid_hash
             crop_w = max(48, int(round(width * grid_w * column_span * 0.97)))
             crop_h = max(48, int(round(height * grid_h * row_span * 0.78)))
+            separator_y = self._character_owned_separator_y(bgr, grid)
             added = 0
             screen_matches = 0
-            for row_fraction in CHARACTER_GRID_ROW_FRACTIONS:
-                for column_fraction in CHARACTER_GRID_COLUMN_FRACTIONS:
-                    center_x = (grid_x + grid_w * column_fraction) * width
-                    center_y = (grid_y + grid_h * row_fraction) * height
-                    left = int(round(center_x - crop_w / 2))
-                    top = int(round(center_y - crop_h / 2))
-                    right = left + crop_w
-                    bottom = top + crop_h
-                    if left < 0 or top < 0 or right > width or bottom > height:
-                        continue
-                    match = matcher.match(bgr[top:bottom, left:right])
-                    if match is None or not match.card_id or match.card_id in seen:
-                        continue
-                    seen.add(match.card_id)
-                    screen_matches += 1
-                    result.records.append(
-                        {
-                            "item_id": match.card_id,
-                            "display_name": match.character_name,
-                            "rarity": "",
-                            "variant": match.title,
-                            "limit_break": 0,
-                            "fingerprint": "",
-                            "metadata": {
-                                "source": "avatar_catalog_match",
-                                "catalog_card_id": match.card_id,
-                                "dress_id": match.dress_id,
-                                "canonical_name": match.canonical_name,
-                                "local_image": match.local_image,
-                                "match_score": round(match.score, 3),
-                                "second_score": round(match.second_score, 3),
-                                "screen": screen_index + 1,
-                            },
-                        }
-                    )
-                    added += 1
+
+            def record_match(match, column_index: int, row_marker) -> None:
+                nonlocal added, screen_matches
+                if match is None or not match.card_id or match.card_id in seen:
+                    return
+                seen.add(match.card_id)
+                screen_matches += 1
+                result.records.append(
+                    {
+                        "item_id": match.card_id,
+                        "display_name": match.character_name,
+                        "rarity": "",
+                        "variant": match.title,
+                        "limit_break": 0,
+                        "fingerprint": "",
+                        "metadata": {
+                            "source": "avatar_catalog_match",
+                            "catalog_card_id": match.card_id,
+                            "dress_id": match.dress_id,
+                            "canonical_name": match.canonical_name,
+                            "local_image": match.local_image,
+                            "match_score": round(match.score, 3),
+                            "second_score": round(match.second_score, 3),
+                            "screen": screen_index + 1,
+                            "grid_column": column_index,
+                            "grid_row": row_marker,
+                        },
+                    }
+                )
+                added += 1
+
+            if separator_y is None:
+                for row_index, row_fraction in enumerate(CHARACTER_GRID_ROW_FRACTIONS):
+                    for column_index, column_fraction in enumerate(CHARACTER_GRID_COLUMN_FRACTIONS):
+                        center_x = (grid_x + grid_w * column_fraction) * width
+                        center_y = (grid_y + grid_h * row_fraction) * height
+                        left = int(round(center_x - crop_w / 2))
+                        top = int(round(center_y - crop_h / 2))
+                        right = left + crop_w
+                        bottom = top + crop_h
+                        if left < 0 or top < 0 or right > width or bottom > height:
+                            continue
+                        match = matcher.match(bgr[top:bottom, left:right])
+                        record_match(match, column_index, row_index)
+            else:
+                # The list can stop at an arbitrary scroll offset near the owned/unowned
+                # boundary. Match the visible owned region with a small vertical slide,
+                # but never crop pixels at or below the green separator.
+                candidates: dict[str, tuple[Any, int, int]] = {}
+                step = max(8, int(round(crop_h * 0.12)))
+                grid_top = int(round(grid_y * height))
+                start_center = grid_top + int(round(crop_h * 0.25))
+                stop_center = separator_y - crop_h // 2
+                if start_center <= stop_center:
+                    for column_index, column_fraction in enumerate(CHARACTER_GRID_COLUMN_FRACTIONS):
+                        center_x = (grid_x + grid_w * column_fraction) * width
+                        left = int(round(center_x - crop_w / 2))
+                        if left < 0 or left + crop_w > width:
+                            continue
+                        for center_y in range(start_center, stop_center + 1, step):
+                            top = center_y - crop_h // 2
+                            bottom = top + crop_h
+                            if top < 0 or bottom > separator_y:
+                                continue
+                            match = matcher.match(bgr[top:bottom, left : left + crop_w])
+                            if match is None or not match.card_id:
+                                continue
+                            previous = candidates.get(match.card_id)
+                            if previous is None or match.score > previous[0].score:
+                                candidates[match.card_id] = (match, column_index, center_y)
+                for match, column_index, center_y in sorted(
+                    candidates.values(), key=lambda item: (item[2], item[1])
+                ):
+                    record_match(match, column_index, center_y)
+
             self._event(
                 "inventory_scan.character_avatar_screen",
                 "育成马娘头像目录比对完成",
@@ -507,7 +585,13 @@ class VisionInventoryScanner:
                 added=added,
                 total=len(result.records),
                 page_changed=page_changed,
+                owned_separator_detected=separator_y is not None,
+                owned_separator_y=round(separator_y / height, 4) if separator_y is not None else None,
+                scan_mode="owned_region_sliding" if separator_y is not None else "fixed_grid",
             )
+            if separator_y is not None:
+                result.stopped_reason = "owned_separator_reached"
+                break
             no_new = no_new + 1 if added == 0 else 0
             if no_new >= self.no_new_limit:
                 result.stopped_reason = "no_new_avatars"
@@ -626,6 +710,7 @@ class VisionInventoryScanner:
         backend,
         directory: Path,
         index: int,
+        account_id: str,
         system_prompt: str,
         user_prompt: str,
     ) -> tuple[dict[str, Any] | None, bool, str, Path]:
@@ -647,32 +732,112 @@ class VisionInventoryScanner:
             )
         except Exception:
             art_fingerprint = ""
+        normalized_ocr = normalize_ocr_marks(ocr_text)
+        ocr_is_detail = classify_uma_page(ocr_text) == "support_card_detail" or is_support_detail_text(normalized_ocr)
+        session_fingerprint_key = (account_id, art_fingerprint) if art_fingerprint else None
+        if self.fingerprint_index is not None and session_fingerprint_key is not None and ocr_is_detail:
+            session_entry = self._session_support_fingerprints.get(session_fingerprint_key)
+            if session_entry is not None:
+                reused_entry = {
+                    **session_entry,
+                    "metadata": dict(session_entry.get("metadata") or {}),
+                }
+                reuse_metadata = reused_entry["metadata"]
+                reuse_metadata["source"] = "account_library_fingerprint_reuse"
+                reuse_metadata["account_library_fingerprint_reuse"] = True
+                reuse_metadata["session_fingerprint_reuse"] = True
+                reuse_metadata["local_fingerprint_match"] = {
+                    "key": f"session:{account_id}:{reused_entry.get('card_id', '')}",
+                    "similarity": 1.0,
+                }
+                self._event(
+                    "inventory_scan.support_card_reused",
+                    "支援卡命中本次扫描缓存指纹，跳过模型调用",
+                    card_index=index + 1,
+                    account_id=account_id,
+                    card_id=str(reused_entry.get("card_id") or ""),
+                    similarity=1.0,
+                    cache_scope="scan_session",
+                )
+                return reused_entry, True, "", screenshot
         fingerprint_hint = ""
         matched_fingerprint_key = ""
         matched_fingerprint_similarity = 0.0
+        fingerprint_matches = []
         if self.fingerprint_index is not None and art_fingerprint:
             try:
-                matches = self.fingerprint_index.query_fingerprint(art_fingerprint, limit=1, min_similarity=0.9)
+                fingerprint_matches = self.fingerprint_index.query_fingerprint(
+                    art_fingerprint,
+                    limit=max(1, len(self.fingerprint_index.entries)),
+                    min_similarity=SUPPORT_CARD_FINGERPRINT_HINT_MIN_SIMILARITY,
+                )
             except Exception:
-                matches = []
-            if matches:
-                hit = matches[0]
-                matched_fingerprint_key = hit.key
-                matched_fingerprint_similarity = hit.similarity
-                metadata = hit.metadata or {}
-                parts = [
-                    str(metadata.get("display_name") or hit.label or "").strip(),
-                    str(metadata.get("rarity", "")).strip(),
-                    str(metadata.get("card_type", "")).strip(),
-                ]
-                detail = " / ".join(part for part in parts if part)
-                if detail:
-                    fingerprint_hint = (
-                        f"\n本地图标指纹库相似记录（仅作辅助，请以当前图片为准）：{detail}；"
-                        f"相似度 {hit.similarity:.2f}"
+                fingerprint_matches = []
+        account_hit = None
+        for hit in fingerprint_matches:
+            metadata = hit.metadata or {}
+            key_parts = hit.key.split(":", 2)
+            kind = str(metadata.get("kind") or ("support_card" if key_parts and key_parts[0] == "support" else ""))
+            hit_account_id = str(metadata.get("account_id") or (key_parts[1] if len(key_parts) >= 3 else ""))
+            if kind == "support_card" and hit_account_id == account_id:
+                account_hit = hit
+                break
+        hint_hit = account_hit or (fingerprint_matches[0] if fingerprint_matches else None)
+        if hint_hit is not None:
+            matched_fingerprint_key = hint_hit.key
+            matched_fingerprint_similarity = hint_hit.similarity
+            metadata = hint_hit.metadata or {}
+            parts = [
+                str(metadata.get("display_name") or hint_hit.label or "").strip(),
+                str(metadata.get("rarity", "")).strip(),
+                str(metadata.get("card_type", "")).strip(),
+            ]
+            detail = " / ".join(part for part in parts if part)
+            if detail:
+                fingerprint_hint = (
+                    f"\n本地图标指纹库相似记录（仅作辅助，请以当前图片为准）：{detail}；"
+                    f"相似度 {hint_hit.similarity:.2f}"
+                )
+
+        if (
+            account_hit is not None
+            and account_hit.similarity >= SUPPORT_CARD_REUSE_MIN_SIMILARITY
+            and ocr_is_detail
+        ):
+            metadata = account_hit.metadata or {}
+            key_parts = account_hit.key.split(":", 2)
+            card_id = str(metadata.get("card_id") or (key_parts[2] if len(key_parts) >= 3 else "")).strip()
+            display_name = str(metadata.get("display_name") or account_hit.label or "").strip()
+            if card_id and display_name:
+                reused_entry = self._normalize_entry(
+                    "support_cards",
+                    {
+                        "card_id": card_id,
+                        "display_name": display_name,
+                        "rarity": str(metadata.get("rarity", "")).strip(),
+                        "card_type": str(metadata.get("card_type", "")).strip(),
+                        "level": metadata.get("level", 0),
+                        "limit_break": metadata.get("limit_break", 0),
+                        "fingerprint": art_fingerprint,
+                    },
+                )
+                if reused_entry is not None:
+                    reuse_metadata = reused_entry.setdefault("metadata", {})
+                    reuse_metadata["source"] = "account_library_fingerprint_reuse"
+                    reuse_metadata["account_library_fingerprint_reuse"] = True
+                    reuse_metadata["local_fingerprint_match"] = {
+                        "key": account_hit.key,
+                        "similarity": account_hit.similarity,
+                    }
+                    self._event(
+                        "inventory_scan.support_card_reused",
+                        "支援卡命中当前账号已有指纹，跳过模型调用",
+                        card_index=index + 1,
+                        account_id=account_id,
+                        card_id=card_id,
+                        similarity=round(account_hit.similarity, 4),
                     )
-        normalized_ocr = normalize_ocr_marks(ocr_text)
-        ocr_is_detail = classify_uma_page(ocr_text) == "support_card_detail" or is_support_detail_text(normalized_ocr)
+                    return reused_entry, True, "", screenshot
         last_error = "模型没有返回可用的支援卡对象"
         request_max_tokens = self.max_tokens
         for attempt in range(self.parse_attempts):
@@ -750,6 +915,11 @@ class VisionInventoryScanner:
                     "key": matched_fingerprint_key,
                     "similarity": matched_fingerprint_similarity,
                 }
+            if self.fingerprint_index is not None and session_fingerprint_key is not None:
+                self._session_support_fingerprints[session_fingerprint_key] = {
+                    **entry,
+                    "metadata": dict(entry.get("metadata") or {}),
+                }
             return entry, True, "", screenshot
         return None, True, last_error, screenshot
 
@@ -774,7 +944,7 @@ class VisionInventoryScanner:
                 )
                 time.sleep(self.settle_seconds)
                 entry, is_detail, error, screenshot = self._analyze_support_detail(
-                    backend, directory, 0, system_prompt, user_prompt
+                    backend, directory, 0, account_id, system_prompt, user_prompt
                 )
                 if is_detail:
                     opened = True
@@ -805,7 +975,10 @@ class VisionInventoryScanner:
                         result.stopped_reason = "repeated_card_or_end"
                         break
                     seen.add(identity)
-                    result.records.append(current_entry)
+                    if current_entry.get("metadata", {}).get("account_library_fingerprint_reuse"):
+                        result.reused_existing.append(current_entry)
+                    else:
+                        result.records.append(current_entry)
                     consecutive_failures = 0
                 else:
                     consecutive_failures += 1
@@ -833,7 +1006,7 @@ class VisionInventoryScanner:
                 time.sleep(self.settle_seconds)
                 self._checkpoint(f"support_detail:next:{index + 1}")
                 entry, is_detail, error, screenshot = self._analyze_support_detail(
-                    backend, directory, index + 1, system_prompt, user_prompt
+                    backend, directory, index + 1, account_id, system_prompt, user_prompt
                 )
                 if not is_detail:
                     result.stopped_reason = "left_detail_page"

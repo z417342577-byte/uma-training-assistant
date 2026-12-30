@@ -52,6 +52,7 @@ from uma_assistant.runtime.paths import AppPaths
 from uma_assistant.runtime.resources import bundled_catalog_asset_path, bundled_catalog_package
 from uma_assistant.runtime.secrets import DpapiSecretStore
 from uma_assistant.workflows.stamina import StaminaWorkflow
+from uma_assistant.workflows.training_preparation import build_training_preparation_plan
 
 
 @dataclass(slots=True)
@@ -147,6 +148,10 @@ class AppService:
             self.repair_support_card_labels()
         except Exception as exc:
             self.event_log.write("support_cards.label_repair_failed", "支援卡标签修正失败", error=str(exc))
+        try:
+            self.deduplicate_legacy_support_cards()
+        except Exception as exc:
+            self.event_log.write("support_cards.deduplication_failed", "旧支援卡重复记录清理失败", error=str(exc))
 
     def begin_scan_control(self, scan_type: str) -> ExecutionControl:
         with self._scan_control_lock:
@@ -446,6 +451,15 @@ class AppService:
                 existing = VisualFingerprintIndex.load(self.paths.shared_icon_index_file)
             except (OSError, ValueError, json.JSONDecodeError):
                 existing = VisualFingerprintIndex()
+            if account_id:
+                existing.entries = {
+                    key: entry
+                    for key, entry in existing.entries.items()
+                    if not (
+                        str((entry.metadata or {}).get("account_id") or "") == account_id
+                        or (len(key.split(":", 2)) >= 3 and key.split(":", 2)[1] == account_id)
+                    )
+                }
         accounts = self.accounts.list()
         if account_id:
             accounts = [item for item in accounts if item["account_id"] == account_id]
@@ -529,6 +543,23 @@ class AppService:
             settle_seconds=settle_seconds,
             control=self._task_control if self._task_control_task_id == task.task_id else None,
         )
+
+    def clear_account_characters(self, account_id: str) -> dict[str, Any]:
+        if not self._account_exists(account_id):
+            raise ValueError("账号不存在")
+        deleted = self.account_library.clear_characters(account_id)
+        index_report = self.rebuild_library_fingerprint_index(account_id)
+        report = {
+            "account_id": account_id,
+            "deleted": deleted,
+            "fingerprint_entries": index_report.get("total", 0),
+        }
+        self.event_log.write(
+            "account.characters_cleared",
+            "已清理当前账号马娘库",
+            **report,
+        )
+        return report
 
     def execute_task_click(self, action_id: str, point: NormalizedPoint, *, label: str = "") -> ClickExecutionResult:
         executor = self.task_click_executor()
@@ -664,6 +695,55 @@ class AppService:
                 updated=updated,
             )
         return updated
+
+    def deduplicate_legacy_support_cards(self, account_id: str | None = None) -> int:
+        """Remove old fingerprintless auto-scan rows superseded by fingerprinted rows."""
+        accounts = self.accounts.list()
+        if account_id:
+            accounts = [account for account in accounts if account["account_id"] == account_id]
+        removed = 0
+        changed_accounts: list[str] = []
+        for account in accounts:
+            identifier = account["account_id"]
+            cards = self.account_library.list_support_cards(identifier)
+            fingerprint_keys = {
+                (
+                    normalize_catalog_name(card.display_name),
+                    normalize_catalog_name(card.rarity),
+                    normalize_catalog_name(support_command_label(card.card_type)),
+                )
+                for card in cards
+                if card.fingerprint
+            }
+            account_removed = 0
+            for card in cards:
+                if card.fingerprint:
+                    continue
+                metadata = card.metadata if isinstance(card.metadata, dict) else {}
+                if str(metadata.get("source") or "") != "vision_inventory_scan":
+                    continue
+                key = (
+                    normalize_catalog_name(card.display_name),
+                    normalize_catalog_name(card.rarity),
+                    normalize_catalog_name(support_command_label(card.card_type)),
+                )
+                if key not in fingerprint_keys:
+                    continue
+                self.account_library.delete_support_card(identifier, card.card_id)
+                account_removed += 1
+            if account_removed:
+                removed += account_removed
+                changed_accounts.append(identifier)
+        for identifier in changed_accounts:
+            self.rebuild_library_fingerprint_index(identifier)
+        if removed:
+            self.event_log.write(
+                "support_cards.legacy_duplicates_removed",
+                "已清理被带指纹记录取代的旧支援卡重复项",
+                removed=removed,
+                accounts=len(changed_accounts),
+            )
+        return removed
 
     def character_card_catalog(self) -> list[dict[str, Any]]:
         cached = getattr(self, "_character_card_catalog_cache", None)
@@ -1038,6 +1118,9 @@ class AppService:
         )
         return workflow.prepare(click_start=click_start)
 
+    def training_preparation_plan(self, task: MultiRoundTask) -> list[dict[str, Any]]:
+        return [step.as_dict() for step in build_training_preparation_plan(task)]
+
     def preflight(self, task: MultiRoundTask) -> PreflightResult:
         errors: list[str] = []
         if task.account_id is not None:
@@ -1048,9 +1131,9 @@ class AppService:
             errors.append("未选择育成马娘")
         if not task.scenario_id:
             errors.append("未选择育成剧本")
-        if not task.support_loadout_id:
+        if not task.support_loadout_id and not task.game_support_preset_ready:
             errors.append("未选择支援卡编成")
-        if not task.inheritance_loadout_id:
+        if not task.inheritance_loadout_id and not task.game_inheritance_preset_ready:
             errors.append("未选择继承编成")
         if task.trainer_ability_preset_id:
             preset = self.trainer_ability_presets.get(task.trainer_ability_preset_id)
@@ -1084,6 +1167,7 @@ class AppService:
                     errors.append("未找到已标定的竖屏 UI 素材包，竖屏任务暂不能启动")
             except (DeviceBackendError, OSError, RuntimeError, ValueError) as exc:
                 errors.append(str(exc))
+        details["preparation_plan"] = self.training_preparation_plan(task)
         result = PreflightResult(not errors, errors, target=target, device=device, details=details)
         self.event_log.write("task.preflight", "任务预检完成", ok=result.ok, errors=errors, task_id=task.task_id)
         return result
@@ -1226,6 +1310,12 @@ class AppService:
             self._task_control_task_id = task.task_id
             self._last_task_control = control.snapshot().as_dict()
         self.event_log.write("task.control.started", "育成任务进入可暂停/停止状态", task_id=task.task_id)
+        self.event_log.write(
+            "task.preparation_plan",
+            "已生成育成准备跳过计划",
+            task_id=task.task_id,
+            plan=self.training_preparation_plan(task),
+        )
         self.event_log.write(
             "task.started",
             "任务已启动，等待运行状态页确认账号",
@@ -1494,6 +1584,7 @@ class AppService:
                 account_id=account_id,
                 screens=result.screens,
                 records=len(result.records),
+                reused_existing=len(getattr(result, "reused_existing", [])),
                 stopped_reason=result.stopped_reason,
                 warnings=result.warnings[:10],
             )
@@ -1665,6 +1756,7 @@ class AppService:
                 account_id=account_id,
                 screens=result.screens,
                 records=len(result.records),
+                reused_existing=len(getattr(result, "reused_existing", [])),
                 stopped_reason=result.stopped_reason,
                 warnings=result.warnings[:10],
                 display_mode=display_mode,

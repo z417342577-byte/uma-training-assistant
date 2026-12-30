@@ -277,6 +277,71 @@ class InventoryScannerTests(unittest.TestCase):
         self.assertLessEqual(bottom_right.x, 0.432)
         self.assertLessEqual(bottom_right.y, 0.742)
 
+    def test_character_avatar_scan_stops_at_owned_separator_without_scanning_gray_rows(self) -> None:
+        from uma_assistant.recognition.character_avatars import CharacterAvatarMatch
+
+        class SeparatorBackend:
+            def __init__(self) -> None:
+                self.drags = []
+
+            def capture_game_viewport(self):
+                width, height = 640, 360
+                data = bytearray([120, 80, 50, 255]) * (width * height)
+                separator_top = round(height * 0.33)
+                separator_bottom = round(height * 0.35)
+                for y in range(separator_bottom, height):
+                    start = y * width * 4
+                    data[start : start + width * 4] = bytes([120, 80, 100, 255]) * width
+                for y in range(separator_top, separator_bottom):
+                    start = (y * width + round(width * 0.13)) * 4
+                    count = round(width * 0.31)
+                    data[start : start + count * 4] = bytes([8, 204, 127, 255]) * count
+                return CapturedViewport(width, height, width * 4, "BGRA", bytes(data))
+
+            def drag(self, start, end, duration_ms=300):
+                self.drags.append((start, end, duration_ms))
+
+        class GrayAwareMatcher:
+            available_count = 2
+
+            def __init__(self) -> None:
+                self.markers = []
+
+            def match(self, tile):
+                marker = int(tile[tile.shape[0] // 2, tile.shape[1] // 2, 2])
+                self.markers.append(marker)
+                if marker == 100:
+                    card_id = "gray_unowned"
+                    name = "未拥有"
+                else:
+                    card_id = "owned_avatar"
+                    name = "已拥有"
+                return CharacterAvatarMatch(
+                    card_id=card_id,
+                    dress_id=card_id,
+                    character_name=name,
+                    title="[测试皮肤]",
+                    canonical_name=f"[测试皮肤] {name}",
+                    local_image=f"catalog-assets/character-cards/{card_id}.png",
+                    score=20.0,
+                    second_score=2.0,
+                )
+
+        backend = SeparatorBackend()
+        matcher = GrayAwareMatcher()
+        scanner = VisionInventoryScanner(
+            None,
+            max_screens=10,
+            settle_seconds=0,
+            character_avatar_matcher=matcher,
+        )
+        result = scanner.scan("characters", "acc_1", backend, self.root / "screens")
+        self.assertEqual(result.stopped_reason, "owned_separator_reached")
+        self.assertEqual(result.screens, 1)
+        self.assertEqual(backend.drags, [])
+        self.assertEqual([item["item_id"] for item in result.records], ["owned_avatar"])
+        self.assertNotIn(100, matcher.markers)
+
     def test_hall_scan_reads_inheritance_factors_and_uses_arrow(self) -> None:
         backend = FakeBackend()
         detail = {
@@ -554,6 +619,130 @@ class InventoryScannerTests(unittest.TestCase):
         ).scan("support_cards", "acc_1", backend, self.root / "screens")
         self.assertIn("本地图标指纹库相似记录", llm.calls[0]["user_prompt"])
         self.assertEqual(result.records[0]["metadata"]["local_fingerprint_match"]["key"], "support:acc:known")
+
+    def test_support_scan_reuses_current_account_fingerprint_without_llm(self) -> None:
+        backend = FakeBackend()
+        llm = FakeSequenceLlm([])
+        fingerprint_index = VisualFingerprintIndex()
+        fingerprint_index.add_fingerprint(
+            "support:acc_1:known_card",
+            "0000000000000000",
+            label="[已有卡] チーム",
+            metadata={
+                "kind": "support_card",
+                "account_id": "acc_1",
+                "card_id": "known_card",
+                "display_name": "[已有卡] チーム",
+                "rarity": "SSR",
+                "card_type": "速度",
+                "level": 50,
+                "limit_break": 4,
+            },
+        )
+        result = VisionInventoryScanner(
+            llm,
+            settle_seconds=0,
+            ocr_engine=FakeDetailOcr(),
+            fingerprint_index=fingerprint_index,
+        ).scan("support_cards", "acc_1", backend, self.root / "screens")
+        self.assertEqual(llm.calls, [])
+        self.assertEqual(result.records, [])
+        self.assertEqual(len(result.reused_existing), 1)
+        reused = result.reused_existing[0]
+        self.assertEqual(reused["card_id"], "known_card")
+        self.assertEqual(reused["metadata"]["source"], "account_library_fingerprint_reuse")
+        self.assertTrue(reused["metadata"]["account_library_fingerprint_reuse"])
+        self.assertEqual(result.stopped_reason, "repeated_card_or_end")
+        self.assertEqual(len(backend.taps), 3)
+
+    def test_support_scan_session_cache_prevents_model_call_when_looping_to_first_new_card(self) -> None:
+        class EventLog:
+            def __init__(self) -> None:
+                self.entries = []
+
+            def write(self, kind, message, **details):
+                self.entries.append((kind, message, details))
+
+        class VaryingBackend:
+            def __init__(self) -> None:
+                self.sequence = iter([0, 1, 0])
+                self.taps = []
+
+            def capture_game_viewport(self):
+                variant = next(self.sequence, 0)
+                width, height = 128, 80
+                data = bytearray(width * height * 4)
+                for y in range(height):
+                    for x in range(width):
+                        value = 230 if ((x // 8 + y // 8 + variant) % 2) else 30
+                        offset = (y * width + x) * 4
+                        data[offset : offset + 4] = bytes([value, value, value, 255])
+                return CapturedViewport(width, height, width * 4, "BGRA", bytes(data))
+
+            def tap(self, point):
+                self.taps.append((point.x, point.y))
+
+        backend = VaryingBackend()
+        llm = FakeSequenceLlm(
+            [
+                {
+                    "page_type": "support_card_detail",
+                    "support_card": {"display_name": "[新卡一] チーム", "rarity": "SR", "card_type": "速度"},
+                },
+                {
+                    "page_type": "support_card_detail",
+                    "support_card": {"display_name": "[新卡二] チーム", "rarity": "SSR", "card_type": "耐力"},
+                },
+            ]
+        )
+        events = EventLog()
+        scanner = VisionInventoryScanner(
+            llm,
+            settle_seconds=0,
+            ocr_engine=FakeDetailOcr(),
+            fingerprint_index=VisualFingerprintIndex(),
+            event_log=events,
+        )
+        result = scanner.scan("support_cards", "acc_1", backend, self.root / "screens")
+        self.assertEqual(len(result.records), 2)
+        self.assertEqual(len(llm.calls), 2)
+        self.assertEqual(result.stopped_reason, "repeated_card_or_end")
+        reused_events = [entry for entry in events.entries if entry[0] == "inventory_scan.support_card_reused"]
+        self.assertEqual(len(reused_events), 1)
+        self.assertEqual(reused_events[0][2]["cache_scope"], "scan_session")
+
+    def test_support_scan_does_not_reuse_fingerprint_from_other_account(self) -> None:
+        backend = FakeBackend()
+        card = {
+            "page_type": "support_card_detail",
+            "support_card": {"display_name": "[新卡] チーム", "rarity": "SR", "card_type": "耐力"},
+        }
+        llm = FakeSequenceLlm([card, card])
+        fingerprint_index = VisualFingerprintIndex()
+        fingerprint_index.add_fingerprint(
+            "support:acc_other:known_card",
+            "0000000000000000",
+            label="[其他账号已有卡] チーム",
+            metadata={
+                "kind": "support_card",
+                "account_id": "acc_other",
+                "card_id": "known_card",
+                "display_name": "[其他账号已有卡] チーム",
+                "rarity": "SSR",
+                "card_type": "速度",
+                "level": 50,
+                "limit_break": 4,
+            },
+        )
+        result = VisionInventoryScanner(
+            llm,
+            settle_seconds=0,
+            ocr_engine=FakeDetailOcr(),
+            fingerprint_index=fingerprint_index,
+        ).scan("support_cards", "acc_1", backend, self.root / "screens")
+        self.assertEqual(len(llm.calls), 1)
+        self.assertEqual(result.reused_existing, [])
+        self.assertEqual([item["display_name"] for item in result.records], ["[新卡]チーム"])
 
     def test_support_scan_raises_token_budget_after_length_truncation(self) -> None:
         backend = FakeBackend()

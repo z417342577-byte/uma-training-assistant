@@ -101,6 +101,7 @@ class ScrollablePageViewport(tk.Frame):
         self.body = tk.Frame(self.canvas, bg=COLORS["background"])
         self._window = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
         self._refresh_job: str | None = None
+        self._verify_job: str | None = None
         self._last_state: tuple[int, int, int, int] | None = None
         self._laying_out = False
         self.canvas.bind("<Configure>", self._schedule_layout, add="+")
@@ -155,8 +156,20 @@ class ScrollablePageViewport(tk.Frame):
             target_h = max(required_h, available_h - (bar_h if need_h else 0))
             self.canvas.itemconfigure(self._window, width=target_w, height=target_h)
             self.canvas.configure(scrollregion=(0, 0, target_w, target_h))
+            if self._verify_job is None:
+                self._verify_job = self.after_idle(self._verify_layout)
         finally:
             self._laying_out = False
+
+    def _verify_layout(self) -> None:
+        self._verify_job = None
+        if self._last_state is None:
+            return
+        required_w = max(1, self.body.winfo_reqwidth())
+        required_h = max(1, self.body.winfo_reqheight())
+        if (required_w, required_h) != (self._last_state[2], self._last_state[3]):
+            self._last_state = None
+            self._schedule_layout()
 
     def scroll_wheel(self, event) -> str:
         if not self.v_scroll.winfo_ismapped():
@@ -172,6 +185,12 @@ class ScrollablePageViewport(tk.Frame):
             except tk.TclError:
                 pass
             self._refresh_job = None
+        if self._verify_job is not None:
+            try:
+                self.after_cancel(self._verify_job)
+            except tk.TclError:
+                pass
+            self._verify_job = None
         super().destroy()
 
 
@@ -610,6 +629,9 @@ class TaskPage(BasePage):
         canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
         self.vars: dict[str, tk.Variable] = {}
+        self.entries: dict[str, ttk.Entry] = {}
+        self.number_entries: dict[str, ttk.Spinbox] = {}
+        self._numeric_validate_command = (self.register(self._validate_numeric_input), "%P")
         self._build_form()
 
     def _var(self, name: str, default: str = "") -> tk.StringVar:
@@ -623,7 +645,44 @@ class TaskPage(BasePage):
         ttk.Label(frame, text=label, style="Card.TLabel").pack(anchor="w", pady=(0, 4))
         entry = ttk.Entry(frame, textvariable=self._var(name), width=width)
         entry.pack(fill="x")
+        self.entries[name] = entry
         return entry
+
+    @staticmethod
+    def _validate_numeric_input(proposed: str) -> bool:
+        return proposed == "" or proposed.isdigit()
+
+    def _number_entry(
+        self,
+        row: int,
+        column: int,
+        label: str,
+        name: str,
+        *,
+        default: int,
+        minimum: int,
+        maximum: int,
+        width: int = 28,
+    ) -> ttk.Spinbox:
+        frame = tk.Frame(self.form, bg=COLORS["surface"])
+        frame.grid(row=row, column=column, sticky="ew", padx=18, pady=7)
+        ttk.Label(frame, text=label, style="Card.TLabel").pack(anchor="w", pady=(0, 4))
+        variable = tk.StringVar(value=str(default))
+        self.vars[name] = variable
+        spinbox = ttk.Spinbox(
+            frame,
+            from_=minimum,
+            to=maximum,
+            increment=1,
+            textvariable=variable,
+            width=width,
+            state="normal",
+            validate="key",
+            validatecommand=self._numeric_validate_command,
+        )
+        spinbox.pack(fill="x")
+        self.number_entries[name] = spinbox
+        return spinbox
 
     def _combo(self, row: int, column: int, label: str, name: str, values: list[str] | None = None) -> ttk.Combobox:
         frame = tk.Frame(self.form, bg=COLORS["surface"])
@@ -688,17 +747,51 @@ class TaskPage(BasePage):
         row += 1
         ttk.Label(self.form, text="多轮与安全停止", style="Section.TLabel").grid(row=row, column=0, columnspan=2, sticky="w", padx=18, pady=(16, 4))
         row += 1
-        self._entry(row, 0, "最大轮数", "max_rounds")
-        self._entry(row, 1, "单场闹钟上限", "max_alarm_per_run")
+        self._number_entry(
+            row,
+            0,
+            "最大轮数",
+            "max_rounds",
+            default=1,
+            minimum=1,
+            maximum=999,
+        )
+        self._number_entry(
+            row,
+            1,
+            "单场闹钟上限",
+            "max_alarm_per_run",
+            default=5,
+            minimum=0,
+            maximum=999,
+        )
         row += 1
         flags = tk.Frame(self.form, bg=COLORS["surface"])
         flags.grid(row=row, column=0, columnspan=2, sticky="w", padx=18, pady=8)
         self.vars["game_inheritance"] = tk.BooleanVar(value=False)
+        self.vars["game_support"] = tk.BooleanVar(value=False)
         self.vars["game_auto"] = tk.BooleanVar(value=False)
         self.vars["stop_on_target"] = tk.BooleanVar(value=True)
-        ttk.Checkbutton(flags, text="种马预设已完成", variable=self.vars["game_inheritance"]).pack(side="left", padx=(0, 14))
-        ttk.Checkbutton(flags, text="局内 Auto 已设置", variable=self.vars["game_auto"]).pack(side="left", padx=(0, 14))
-        ttk.Checkbutton(flags, text="达标自动停止", variable=self.vars["stop_on_target"]).pack(side="left")
+        ttk.Checkbutton(
+            flags,
+            text="种马预设已完成",
+            variable=self.vars["game_inheritance"],
+        ).grid(row=0, column=0, sticky="w", padx=(0, 18), pady=3)
+        ttk.Checkbutton(
+            flags,
+            text="支援卡编成已手动完成",
+            variable=self.vars["game_support"],
+        ).grid(row=0, column=1, sticky="w", pady=3)
+        ttk.Checkbutton(
+            flags,
+            text="局内 Auto 已设置",
+            variable=self.vars["game_auto"],
+        ).grid(row=1, column=0, sticky="w", padx=(0, 18), pady=3)
+        ttk.Checkbutton(
+            flags,
+            text="达标自动停止",
+            variable=self.vars["stop_on_target"],
+        ).grid(row=1, column=1, sticky="w", pady=3)
         row += 1
         actions = tk.Frame(self.form, bg=COLORS["surface"])
         actions.grid(row=row, column=0, columnspan=2, sticky="ew", padx=18, pady=(14, 22))
@@ -821,6 +914,7 @@ class TaskPage(BasePage):
         self.character_dropdown.set_value(task.character_id)
         self.scenario_dropdown.set_value(task.scenario_id)
         self.vars["game_inheritance"].set(task.game_inheritance_preset_ready)
+        self.vars["game_support"].set(task.game_support_preset_ready)
         self.vars["game_auto"].set(task.game_auto_setting_ready)
         self.vars["stop_on_target"].set(task.stop_on_target)
 
@@ -833,6 +927,7 @@ class TaskPage(BasePage):
         self.character_dropdown.set_value("")
         self.scenario_dropdown.set_value("")
         self.vars["game_inheritance"].set(False)
+        self.vars["game_support"].set(False)
         self.vars["game_auto"].set(False)
         self.vars["stop_on_target"].set(True)
 
@@ -892,6 +987,7 @@ class TaskPage(BasePage):
         task.max_alarm_per_run = max(0, int(self.vars["max_alarm_per_run"].get() or "0"))
         task.max_rounds = max(1, int(self.vars["max_rounds"].get() or "1"))
         task.game_inheritance_preset_ready = bool(self.vars["game_inheritance"].get())
+        task.game_support_preset_ready = bool(self.vars["game_support"].get())
         task.game_auto_setting_ready = bool(self.vars["game_auto"].get())
         task.stop_on_target = bool(self.vars["stop_on_target"].get())
         return task
@@ -933,7 +1029,13 @@ class TaskPage(BasePage):
         result = self.service.preflight(task)
         if result.ok:
             self.preflight_label.configure(text="预检通过", foreground=COLORS["success"])
-            messagebox.showinfo("预检通过", f"平台：{result.target.backend_display_name_snapshot}\n设备：{result.target.device_display_name_snapshot}\n视口：{result.details.get('viewport', '—')}", parent=self)
+            skipped = [
+                str(item.get("label") or item.get("step_id") or "")
+                for item in result.details.get("preparation_plan", [])
+                if item.get("action") == "skip_manual_complete"
+            ]
+            skipped_text = f"\n将跳过育成准备步骤：{'、'.join(skipped)}" if skipped else ""
+            messagebox.showinfo("预检通过", f"平台：{result.target.backend_display_name_snapshot}\n设备：{result.target.device_display_name_snapshot}\n视口：{result.details.get('viewport', '—')}{skipped_text}", parent=self)
         else:
             self.preflight_label.configure(text="预检未通过", foreground=COLORS["danger"])
             messagebox.showwarning("预检未通过", "\n".join(f"· {item}" for item in result.errors), parent=self)
@@ -1684,7 +1786,14 @@ class FormationPage(BasePage):
         ttk.Button(toolbar, text="新增马娘卡", command=self._add_character).pack(side="left", padx=(10, 4), pady=10)
         ttk.Button(toolbar, text="扫描马娘卡库存", command=lambda: self._scan("characters")).pack(side="left", padx=4)
         ttk.Button(toolbar, text="删除选中马娘卡", style="Danger.TButton", command=self._delete_character).pack(side="left", padx=4)
-        ttk.Label(toolbar, text="供任务选择育成马娘与服装版本；扫描前不会修改账号库存", style="CardMuted.TLabel").pack(side="left", padx=10)
+        self.clear_character_button = ttk.Button(
+            toolbar,
+            text="一键清理库数据",
+            style="Danger.TButton",
+            command=self._clear_character_library,
+        )
+        self.clear_character_button.pack(side="left", padx=4)
+        ttk.Label(toolbar, text="仅影响当前账号马娘库", style="CardMuted.TLabel").pack(side="left", padx=10)
         self.trees["characters"] = self._tree(
             self.tab_characters,
             [("id", "马娘卡 ID", 170), ("name", "名称", 220), ("rarity", "稀有度", 80), ("variant", "服装／版本", 150), ("lb", "突破", 70)],
@@ -1796,12 +1905,19 @@ class FormationPage(BasePage):
         checks.grid(row=9, column=0, columnspan=4, sticky="w", padx=16, pady=10)
         ttk.Checkbutton(checks, text="启用体力恢复", variable=self.preset_vars["stamina_enabled"]).pack(side="left", padx=(0, 16))
         ttk.Checkbutton(checks, text="允许临时停止 Auto", variable=self.preset_vars["allow_stop_auto"]).pack(side="left")
-        ttk.Button(form, text="保存比赛与技能预设", style="Accent.TButton", command=self._save_advanced_preset).grid(row=10, column=0, columnspan=2, sticky="w", padx=16, pady=(8, 18))
-        ttk.Button(
+        self.preset_save_button = ttk.Button(
+            form,
+            text="保存比赛与技能预设",
+            style="Accent.TButton",
+            command=self._save_advanced_preset,
+        )
+        self.preset_save_button.grid(row=10, column=0, columnspan=2, sticky="w", padx=16, pady=(8, 12))
+        self.preset_manage_button = ttk.Button(
             form,
             text="管理训练员能力预设",
             command=self._manage_trainer_ability_presets,
-        ).grid(row=10, column=2, columnspan=2, sticky="w", padx=16, pady=(8, 18))
+        )
+        self.preset_manage_button.grid(row=10, column=2, columnspan=2, sticky="w", padx=16, pady=(8, 12))
 
     def _selected_preset_task(self) -> MultiRoundTask | None:
         task_id = getattr(self, "preset_task_map", {}).get(self.preset_task_combo.get())
@@ -2361,6 +2477,38 @@ class FormationPage(BasePage):
         if account_id:
             self._delete_selected("characters", lambda item: self.service.account_library.delete_character(account_id, item.item_id))
 
+    def _clear_character_library(self) -> None:
+        account_id = self._account_id()
+        if not account_id:
+            messagebox.showwarning("没有账号", "请先选择要清理马娘库的账号。", parent=self)
+            return
+        if self.scan_in_progress:
+            messagebox.showinfo("扫描进行中", "请等待当前扫描结束或停止后再清理马娘库。", parent=self)
+            return
+        count = len(self.service.account_library.list_characters(account_id))
+        if count <= 0:
+            messagebox.showinfo("马娘库为空", "当前账号没有可清理的已拥有马娘记录。", parent=self)
+            return
+        if not messagebox.askyesno(
+            "确认清理马娘库",
+            f"将删除当前账号的全部 {count} 条已拥有马娘记录，用于清除误识别数据。\n\n"
+            "此操作不会删除支援卡、殿堂马娘或其他账号数据，且清理后无法撤销。是否继续？",
+            icon="warning",
+            parent=self,
+        ):
+            return
+        try:
+            report = self.service.clear_account_characters(account_id)
+        except Exception as exc:
+            messagebox.showerror("清理失败", str(exc), parent=self)
+            return
+        self._refresh_data()
+        messagebox.showinfo(
+            "清理完成",
+            f"已从当前账号马娘库删除 {report['deleted']} 条记录。",
+            parent=self,
+        )
+
     def _delete_support_formation(self) -> None:
         preset_id = self._support_formation_map.get(self.support_formation_combo.get())
         if not preset_id:
@@ -2442,10 +2590,15 @@ class FormationPage(BasePage):
             self.service.event_log.write("inventory_scan.failed", "库存扫描失败", error=str(error))
             messagebox.showerror("扫描失败", str(error), parent=self)
             return
-        self.scan_status_label.configure(text=f"扫描完成：{result.screens} 屏 / {len(result.records)} 条")
+        reused_count = len(getattr(result, "reused_existing", []))
+        reused_text = f" / 复用已有卡 {reused_count} 条" if reused_count else ""
+        self.scan_status_label.configure(
+            text=f"扫描完成：{result.screens} 屏 / 新增 {len(result.records)} 条{reused_text}"
+        )
         if not result.records:
             diagnostic = "\n".join(result.warnings[:5])
-            messagebox.showinfo("扫描完成", f"读取 {result.screens} 屏，未发现可导入条目。停止原因：{result.stopped_reason}" + (f"\n\n{diagnostic}" if diagnostic else ""), parent=self)
+            reused_summary = f"\n命中当前账号已有指纹并跳过模型调用的卡：{reused_count} 张。" if reused_count else ""
+            messagebox.showinfo("扫描完成", f"读取 {result.screens} 屏，未发现新增可导入条目。{reused_summary}\n停止原因：{result.stopped_reason}" + (f"\n\n{diagnostic}" if diagnostic else ""), parent=self)
             return
         preview = result.records[:8]
         lines = [f"· {item.get('display_name', '?')}  {item.get('rarity', '')}  {item.get('card_type', item.get('variant', ''))}" for item in preview]
@@ -2456,7 +2609,7 @@ class FormationPage(BasePage):
             warning_text = "\n\n警告：\n" + "\n".join(f"· {item}" for item in result.warnings[:3])
         if not messagebox.askyesno(
             "确认导入扫描结果",
-            f"读取 {result.screens} 屏，识别 {len(result.records)} 条。\n\n"
+            f"读取 {result.screens} 屏，识别新增 {len(result.records)} 条，复用已有卡 {reused_count} 条。\n\n"
             + "\n".join(lines)
             + warning_text
             + "\n\n是否导入当前账号库存？",

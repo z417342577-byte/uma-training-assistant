@@ -382,6 +382,149 @@ class DesktopSmokeTests(unittest.TestCase):
         finally:
             shutil.rmtree(temp_path, ignore_errors=True)
 
+    def test_task_page_manual_game_setup_flags_persist(self) -> None:
+        from tkinter import ttk
+
+        from uma_assistant.ui import DesktopApp
+
+        temp_path = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        temp_path.mkdir(parents=True)
+        try:
+            service = AppService(AppPaths(temp_path))
+            app = DesktopApp(service)
+            app.attributes("-alpha", 0.0)
+            app.geometry("1240x800+0+0")
+            try:
+                app.show_page("tasks")
+                app.update()
+                page = app.pages["tasks"]
+                self.assertIn("game_support", page.vars)
+                self.assertEqual(page.vars["max_rounds"].get(), "1")
+                self.assertEqual(page.vars["max_alarm_per_run"].get(), "5")
+                self.assertIsInstance(page.number_entries["max_rounds"], ttk.Spinbox)
+                self.assertIsInstance(page.number_entries["max_alarm_per_run"], ttk.Spinbox)
+                self.assertEqual(str(page.number_entries["max_rounds"].cget("state")), "normal")
+                self.assertEqual(str(page.number_entries["max_alarm_per_run"].cget("state")), "normal")
+                page.number_entries["max_rounds"].delete(0, "end")
+                page.number_entries["max_rounds"].insert(0, "3")
+                page.number_entries["max_alarm_per_run"].delete(0, "end")
+                page.number_entries["max_alarm_per_run"].insert(0, "2")
+                app.update()
+                self.assertEqual(page.vars["max_rounds"].get(), "3")
+                self.assertEqual(page.vars["max_alarm_per_run"].get(), "2")
+                page.vars["game_inheritance"].set(True)
+                page.vars["game_support"].set(True)
+                task = page._task_from_form()
+                service.save_task(task)
+                loaded = service.tasks.get(task.task_id)
+                self.assertTrue(loaded.game_inheritance_preset_ready)
+                self.assertTrue(loaded.game_support_preset_ready)
+                self.assertEqual(loaded.max_rounds, 3)
+                self.assertEqual(loaded.max_alarm_per_run, 2)
+
+                page._new_task()
+                self.assertFalse(page.vars["game_inheritance"].get())
+                self.assertFalse(page.vars["game_support"].get())
+                self.assertEqual(page.vars["max_rounds"].get(), "1")
+                self.assertEqual(page.vars["max_alarm_per_run"].get(), "5")
+                page._load_task(loaded)
+                self.assertTrue(page.vars["game_inheritance"].get())
+                self.assertTrue(page.vars["game_support"].get())
+                self.assertEqual(page.vars["max_rounds"].get(), "3")
+                self.assertEqual(page.vars["max_alarm_per_run"].get(), "2")
+            finally:
+                app.destroy()
+        finally:
+            shutil.rmtree(temp_path, ignore_errors=True)
+
+    def test_formation_presets_tab_fits_window_and_scrolls_actions_at_minimum_size(self) -> None:
+        from uma_assistant.ui import DesktopApp
+
+        temp_path = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        temp_path.mkdir(parents=True)
+        try:
+            app = DesktopApp(AppService(AppPaths(temp_path)))
+            app.attributes("-alpha", 0.0)
+            try:
+                app.geometry("1243x831+0+0")
+                app.show_page("formations")
+                app.update()
+                page = app.pages["formations"]
+                page.notebook.select(page.tab_presets)
+                for _ in range(6):
+                    app.update_idletasks()
+                    app.update()
+                viewport = app.page_viewports["formations"]
+                self.assertFalse(viewport.h_scroll.winfo_ismapped())
+                self.assertFalse(viewport.v_scroll.winfo_ismapped())
+
+                app.geometry("1100x700+0+0")
+                for _ in range(6):
+                    app.update_idletasks()
+                    app.update()
+                self.assertFalse(viewport.h_scroll.winfo_ismapped())
+                self.assertTrue(viewport.v_scroll.winfo_ismapped())
+                region = [float(value) for value in str(viewport.canvas.cget("scrollregion")).split()]
+                self.assertGreaterEqual(region[3], page.winfo_reqheight() - 1)
+
+                viewport.canvas.yview_moveto(1.0)
+                app.update()
+                canvas_bottom = viewport.canvas.winfo_rooty() + viewport.canvas.winfo_height()
+                for button in (page.preset_save_button, page.preset_manage_button):
+                    button_bottom = button.winfo_rooty() + button.winfo_height()
+                    self.assertGreaterEqual(button.winfo_rooty(), viewport.canvas.winfo_rooty())
+                    self.assertLessEqual(button_bottom, canvas_bottom + 2)
+            finally:
+                app.destroy()
+        finally:
+            shutil.rmtree(temp_path, ignore_errors=True)
+
+    def test_character_library_one_click_clear_only_removes_current_account(self) -> None:
+        from unittest.mock import patch
+
+        from uma_assistant.domain.models import OwnedCharacterCard
+        from uma_assistant.ui import DesktopApp
+
+        temp_path = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        temp_path.mkdir(parents=True)
+        try:
+            service = AppService(AppPaths(temp_path))
+            account_id = service.accounts.create("待清理账号")
+            other_account = service.accounts.create("其他账号")
+            service.set_current_account(account_id)
+            for item_id, display_name in (("wrong_1", "误识别一"), ("wrong_2", "误识别二")):
+                service.account_library.upsert_character(
+                    OwnedCharacterCard(account_id, item_id, display_name, "SSR", "[测试]", 0, "")
+                )
+            service.account_library.upsert_character(
+                OwnedCharacterCard(other_account, "other", "其他账号马娘", "SSR", "", 0, "")
+            )
+            app = DesktopApp(service)
+            app.attributes("-alpha", 0.0)
+            app.geometry("1240x800+0+0")
+            try:
+                app.show_page("formations")
+                app.update()
+                page = app.pages["formations"]
+                page.notebook.select(page.tab_characters)
+                app.update()
+                self.assertEqual(str(page.clear_character_button.cget("text")), "一键清理库数据")
+                self.assertEqual(len(page.trees["characters"].get_children()), 2)
+
+                with patch("uma_assistant.ui.app.messagebox.askyesno", return_value=True) as confirm, patch(
+                    "uma_assistant.ui.app.messagebox.showinfo"
+                ):
+                    page._clear_character_library()
+                    app.update()
+                confirm.assert_called_once()
+                self.assertEqual(service.account_library.list_characters(account_id), [])
+                self.assertEqual(len(service.account_library.list_characters(other_account)), 1)
+                self.assertEqual(page.trees["characters"].get_children(), ())
+            finally:
+                app.destroy()
+        finally:
+            shutil.rmtree(temp_path, ignore_errors=True)
+
     def test_general_settings_auto_completed_hall_toggle_persists(self) -> None:
         from uma_assistant.ui import DesktopApp
 

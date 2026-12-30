@@ -151,10 +151,120 @@ class VisionProfileTests(unittest.TestCase):
             shutil.rmtree(root, ignore_errors=True)
         self.assertEqual(result["support_card"]["display_name"], "[卡] チーム")
         self.assertEqual(requests[0]["response_format"], {"type": "json_object"})
+        self.assertNotIn("thinking", requests[0])
+        self.assertNotIn("detail", requests[0]["messages"][1]["content"][1]["image_url"])
         self.assertEqual([item["success"] for item in callbacks], [False, True])
         self.assertEqual([item["success"] for item in traces], [False, True])
         self.assertIn("这一帧看不清", traces[0]["response_snippet"])
         self.assertIn("support_card_detail", traces[1]["response_snippet"])
+
+    def test_deepseek_flash_disables_thinking_and_uses_low_image_detail(self) -> None:
+        root = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        root.mkdir(parents=True)
+        image = root / "screen.png"
+        image.write_bytes(b"fake-png")
+        requests = []
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": json.dumps(
+                                        {
+                                            "page_type": "support_card_detail",
+                                            "support_card": {"display_name": "[卡] チーム"},
+                                        }
+                                    )
+                                }
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+                    }
+                ).encode("utf-8")
+
+        def fake_urlopen(request, timeout):
+            requests.append(json.loads(request.data.decode("utf-8")))
+            return Response()
+
+        try:
+            client = VisionLlmClient(
+                base_url="https://api.deepseek.com",
+                model="deepseek-flash",
+                api_key="test-key",
+                provider="deepseek",
+                purpose="library_scan_support_cards",
+            )
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                result = client.complete_json(image, system_prompt="x", user_prompt="y")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+        self.assertEqual(result["support_card"]["display_name"], "[卡] チーム")
+        self.assertEqual(requests[0]["thinking"], {"type": "disabled"})
+        image_part = requests[0]["messages"][1]["content"][1]
+        self.assertEqual(image_part["image_url"]["detail"], "low")
+
+    def test_deepseek_flash_hall_scan_disables_thinking_without_low_image_detail(self) -> None:
+        root = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        root.mkdir(parents=True)
+        image = root / "screen.png"
+        image.write_bytes(b"fake-png")
+        requests = []
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": json.dumps(
+                                        {
+                                            "page_type": "uma_detail",
+                                            "hall_of_fame": {"display_name": "テスト"},
+                                        }
+                                    )
+                                }
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+                    }
+                ).encode("utf-8")
+
+        def fake_urlopen(request, timeout):
+            requests.append(json.loads(request.data.decode("utf-8")))
+            return Response()
+
+        try:
+            client = VisionLlmClient(
+                base_url="https://api.deepseek.com",
+                model="deepseek-flash",
+                api_key="test-key",
+                provider="deepseek",
+                purpose="library_scan_hall_of_fame",
+            )
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                result = client.complete_json(image, system_prompt="x", user_prompt="y")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+        self.assertEqual(result["hall_of_fame"]["display_name"], "テスト")
+        self.assertEqual(requests[0]["thinking"], {"type": "disabled"})
+        image_part = requests[0]["messages"][1]["content"][1]
+        self.assertNotIn("detail", image_part["image_url"])
 
     def test_local_ocr_combines_id_and_cropped_nickname(self) -> None:
         reader = ProfileOcrReader(FakeOcrEngine("テストトレーナー"))

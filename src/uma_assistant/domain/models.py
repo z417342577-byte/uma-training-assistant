@@ -144,6 +144,7 @@ class MultiRoundTask:
     support_loadout_id: str = ""
     inheritance_loadout_id: str = ""
     game_inheritance_preset_ready: bool = False
+    game_support_preset_ready: bool = False
     game_auto_setting_ready: bool = False
     race_schedule_preset_id: str = ""
     trainer_ability_preset_id: str = ""

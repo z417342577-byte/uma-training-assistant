@@ -12,7 +12,9 @@ from uma_assistant.domain.enums import BackendStatus, SelectionMode
 from uma_assistant.domain.models import (
     AssistantSettings,
     ExecutionTarget,
+    HallOfFameEntry,
     MultiRoundTask,
+    OwnedCharacterCard,
     OwnedSupportCard,
     StaminaItemRule,
     StaminaItemStock,
@@ -142,6 +144,106 @@ class DataAndServiceTests(unittest.TestCase):
         self.assertIsNotNone(loaded)
         self.assertTrue(loaded.stamina_recovery_preset.enabled)
         self.assertEqual(loaded.stamina_recovery_preset.per_round_limit, 2)
+
+    def test_task_round_trip_preserves_manual_game_preparation_flags(self) -> None:
+        task = MultiRoundTask(
+            task_id="task_manual_game_ready",
+            name="手动准备标记",
+            account_id=self.account_id,
+            game_inheritance_preset_ready=True,
+            game_support_preset_ready=True,
+        )
+        self.service.save_task(task)
+        loaded = self.service.tasks.get(task.task_id)
+        self.assertTrue(loaded.game_inheritance_preset_ready)
+        self.assertTrue(loaded.game_support_preset_ready)
+
+    def test_clear_account_characters_preserves_other_libraries_and_accounts(self) -> None:
+        other_account = self.service.accounts.create("其他账号")
+        self.service.account_library.upsert_character(
+            OwnedCharacterCard(
+                account_id=self.account_id,
+                item_id="char_wrong_1",
+                display_name="误识别马娘一",
+                rarity="SSR",
+                variant="[测试]",
+                fingerprint="0000000000000001",
+            )
+        )
+        self.service.account_library.upsert_character(
+            OwnedCharacterCard(
+                account_id=self.account_id,
+                item_id="char_wrong_2",
+                display_name="误识别马娘二",
+                rarity="SR",
+                variant="",
+                fingerprint="0000000000000002",
+            )
+        )
+        self.service.account_library.upsert_character(
+            OwnedCharacterCard(
+                account_id=other_account,
+                item_id="char_other",
+                display_name="其他账号马娘",
+                rarity="SSR",
+                fingerprint="0000000000000003",
+            )
+        )
+        self.service.account_library.upsert_support_card(
+            OwnedSupportCard(
+                account_id=self.account_id,
+                card_id="support_keep",
+                display_name="保留支援卡",
+                rarity="SSR",
+                card_type="速度",
+                fingerprint="0000000000000011",
+            )
+        )
+        self.service.account_library.upsert_hall_of_fame(
+            HallOfFameEntry(
+                account_id=self.account_id,
+                entry_id="hall_keep",
+                display_name="保留殿堂马娘",
+                fingerprint="0000000000000021",
+            )
+        )
+        self.service.rebuild_library_fingerprint_index()
+
+        report = self.service.clear_account_characters(self.account_id)
+
+        self.assertEqual(report["deleted"], 2)
+        self.assertEqual(self.service.account_library.list_characters(self.account_id), [])
+        self.assertEqual(len(self.service.account_library.list_characters(other_account)), 1)
+        self.assertEqual(len(self.service.account_library.list_support_cards(self.account_id)), 1)
+        self.assertEqual(len(self.service.account_library.list_hall_of_fame(self.account_id)), 1)
+        entries = self.service.visual_fingerprint_index().entries
+        self.assertNotIn(f"character:{self.account_id}:char_wrong_1", entries)
+        self.assertNotIn(f"character:{self.account_id}:char_wrong_2", entries)
+        self.assertIn(f"character:{other_account}:char_other", entries)
+        self.assertIn(f"support:{self.account_id}:support_keep", entries)
+        self.assertIn(f"hall:{self.account_id}:hall_keep", entries)
+
+    def test_legacy_support_duplicate_cleanup_removes_only_superseded_auto_rows(self) -> None:
+        for card_id, fingerprint, source in (
+            ("legacy_auto", "", "vision_inventory_scan"),
+            ("new_auto", "00000000000000aa", "vision_inventory_scan"),
+            ("manual_rows", "", "manual_import"),
+        ):
+            self.service.account_library.upsert_support_card(
+                OwnedSupportCard(
+                    account_id=self.account_id,
+                    card_id=card_id,
+                    display_name="[重复测试] チーム",
+                    rarity="SSR",
+                    card_type="速度",
+                    fingerprint=fingerprint,
+                    metadata={"source": source},
+                )
+            )
+        removed = self.service.deduplicate_legacy_support_cards(self.account_id)
+        self.assertEqual(removed, 1)
+        remaining = {card.card_id for card in self.service.account_library.list_support_cards(self.account_id)}
+        self.assertEqual(remaining, {"new_auto", "manual_rows"})
 
     def test_trainer_ability_preset_round_trip_and_preflight_validation(self) -> None:
         preset = TrainerAbilityAutoPreset(
@@ -306,6 +408,30 @@ class DataAndServiceTests(unittest.TestCase):
         result = self.service.preflight(task)
         self.assertFalse(result.ok)
         self.assertTrue(any("育成马娘" in error for error in result.errors))
+        self.assertIn("未选择支援卡编成", result.errors)
+        self.assertIn("未选择继承编成", result.errors)
+
+    def test_preflight_accepts_manual_game_preparation_without_preset_ids(self) -> None:
+        task = MultiRoundTask(
+            task_id="task_manual_game_preparation",
+            name="手动完成准备",
+            account_id=self.account_id,
+            character_id="char",
+            scenario_id="scenario",
+            game_inheritance_preset_ready=True,
+            game_support_preset_ready=True,
+        )
+        result = self.service.preflight(task)
+        self.assertNotIn("未选择支援卡编成", result.errors)
+        self.assertNotIn("未选择继承编成", result.errors)
+        actions = {
+            item["step_id"]: item["action"]
+            for item in result.details["preparation_plan"]
+        }
+        self.assertEqual(
+            actions,
+            {"inheritance": "skip_manual_complete", "support_cards": "skip_manual_complete"},
+        )
 
     def test_catalog_import_requires_confirmation_and_can_rollback(self) -> None:
         package_path = self.temp_path / "catalog-v1.json"

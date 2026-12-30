@@ -101,6 +101,17 @@ class VisionLlmClient:
             raise LlmError(f"API Key 未设置；请在设置页保存或设置环境变量 {self.api_key_env}")
         return api_key
 
+    def _uses_deepseek_flash_low_cost_mode(self) -> bool:
+        model = self.model.strip().casefold()
+        return model == "deepseek-flash" or model.startswith("deepseek-flash-")
+
+    def _image_detail(self, *, deepseek_flash: bool) -> str | None:
+        if not deepseek_flash:
+            return None
+        if self.purpose in {"library_scan_support_cards", "offline_support_detail_replay"}:
+            return "low"
+        return None
+
     def _record_usage(self, usage: dict[str, Any], *, success: bool = True, error: str = "") -> None:
         if self.usage_callback is None:
             return
@@ -188,6 +199,8 @@ class VisionLlmClient:
             raise LlmError("视觉大模型地址或模型名未配置")
         api_key = self._key()
         image_url = _image_data_url(image_path)
+        deepseek_flash = self._uses_deepseek_flash_low_cost_mode()
+        image_detail = self._image_detail(deepseek_flash=deepseek_flash)
         total_attempts = max(1, int(attempts))
         last_error = "视觉大模型未返回可解析的 JSON 对象"
         for attempt in range(total_attempts):
@@ -201,13 +214,21 @@ class VisionLlmClient:
                         "role": "user",
                         "content": [
                             {"type": "text", "text": user_prompt},
-                            {"type": "image_url", "image_url": {"url": image_url}},
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": image_url,
+                                    **({"detail": image_detail} if image_detail else {}),
+                                },
+                            },
                         ],
                     },
                 ],
             }
             if max_tokens is not None:
                 payload["max_tokens"] = max(64, int(max_tokens))
+            if deepseek_flash:
+                payload["thinking"] = {"type": "disabled"}
             try:
                 data = self._request_chat(payload, api_key)
             except urllib.error.HTTPError as exc:

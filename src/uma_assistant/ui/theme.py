@@ -84,6 +84,7 @@ def configure_styles(root: tk.Tk) -> None:
     style.map("Accent.TButton", background=[("active", COLORS["accent_dark"])], foreground=[("active", "white")])
     style.configure("Danger.TButton", background="#F6DEDE", foreground=COLORS["danger"])
     style.configure("TEntry", padding=7, fieldbackground="white")
+    style.configure("TSpinbox", padding=7, fieldbackground="white", arrowsize=14)
     style.configure("TCombobox", padding=6, fieldbackground="white")
     checkbox_icons = (
         _checkbox_icon(root, checked=False, enabled=True),

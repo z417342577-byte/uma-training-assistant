@@ -431,6 +431,14 @@ class AccountLibraryRepository:
         with self.database.transaction() as connection:
             connection.execute("DELETE FROM account_characters WHERE account_id = ? AND item_id = ?", (account_id, item_id))
 
+    def clear_characters(self, account_id: str) -> int:
+        with self.database.transaction() as connection:
+            cursor = connection.execute(
+                "DELETE FROM account_characters WHERE account_id = ?",
+                (account_id,),
+            )
+            return int(cursor.rowcount)
+
     def upsert_support_card(self, item: OwnedSupportCard) -> None:
         item.updated_at = utc_now()
         with self.database.transaction() as connection:
