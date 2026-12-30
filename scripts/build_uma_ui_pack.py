@@ -64,7 +64,9 @@ POINTS = {
     "support_list.back": [0.12, 0.85],
     "support_detail.next_arrow": [0.429, 0.201],
     "support_detail.close": [0.276, 0.923],
-    "inventory.scroll": [0.50, 0.65],
+    "character_list.scroll_start": [0.28, 0.68],
+    "character_list.scroll_end": [0.28, 0.36],
+    "inventory.scroll": [0.28, 0.65],
     "display_settings.cancel": [0.21, 0.92],
     "display_settings.ok": [0.36, 0.92],
     "display_settings.reset": [0.36, 0.84],
@@ -108,6 +110,8 @@ PORTRAIT_REQUIRED_POINTS = {
     "support_list.back",
     "support_detail.next_arrow",
     "support_detail.close",
+    "character_list.scroll_start",
+    "character_list.scroll_end",
     "inventory.scroll",
 }
 

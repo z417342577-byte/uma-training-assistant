@@ -1,8 +1,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$PythonHome,
-    [string]$Version = "0.1.0",
+    [string]$Version = "0.1.1",
     [string]$BaseUrl = ".",
-    [string]$ManifestUrl = "https://github.com/OWNER/REPO/releases/download/v$Version/release-manifest.json"
+    [string]$ManifestUrl = "https://github.com/z417342577-byte/uma-training-assistant/releases/download/v$Version/release-manifest.json"
 )
 
 $ErrorActionPreference = "Stop"
@@ -99,6 +99,15 @@ if ($LASTEXITCODE) { throw "运行时清单构建失败" }
 
 Copy-Item -LiteralPath (Join-Path $NativeDir "uma-bootstrap.exe") -Destination (Join-Path $Release "UmaBootstrap.exe") -Force
 Copy-Item -LiteralPath (Join-Path $NativeDir "UmaInstaller.exe") -Destination (Join-Path $Release "UmaTrainingAssistant-Setup-$Version-x64.exe") -Force
+
+$ReleaseNotesSource = Join-Path $Root "docs\releases\v$Version.md"
+if (Test-Path -LiteralPath $ReleaseNotesSource) {
+    Copy-Item -LiteralPath $ReleaseNotesSource -Destination (Join-Path $Release "RELEASE_NOTES.md") -Force
+}
+$ReleaseReadmeSource = Join-Path $Root "docs\releases\README.md"
+if (Test-Path -LiteralPath $ReleaseReadmeSource) {
+    Copy-Item -LiteralPath $ReleaseReadmeSource -Destination (Join-Path $Release "README.md") -Force
+}
 
 $HashTargets = Get-ChildItem -LiteralPath $Release -File | Where-Object { $_.Name -notin @('SHA256SUMS.txt') } | Sort-Object Name
 $Lines = foreach ($File in $HashTargets) {

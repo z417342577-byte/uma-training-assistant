@@ -28,6 +28,13 @@ def is_support_detail_text(text: str) -> bool:
     return "サポ" in normalized and "効果" in normalized and "閉じる" in normalized
 
 
+def is_uma_detail_text(text: str) -> bool:
+    normalized = normalize_ocr_marks(text)
+    return "ウマ娘" in normalized and "詳細" in normalized and any(
+        mark in normalized for mark in ("継承", "育成情報", "スキル", "閉じる")
+    )
+
+
 def classify_uma_page(raw_text: str) -> str:
     """Classify the Japanese client page from OCR text without guessing on unknown frames."""
     text = normalize_ocr_marks(raw_text)
@@ -36,6 +43,8 @@ def classify_uma_page(raw_text: str) -> str:
 
     if re.search(r"(?<!\d)\d{9}(?!\d)", text) and "プロフィール" in text:
         return "profile"
+    if is_uma_detail_text(text):
+        return "uma_detail"
     if is_support_detail_text(text) or "解放結晶交換" in text or "解放結贔交換" in text:
         return "support_card_detail"
     if "表示設定" in text and any(mark in text for mark in ("絞り込み", "ソート", "因子")):
@@ -49,6 +58,10 @@ def classify_uma_page(raw_text: str) -> str:
         or (any(mark in text for mark in ("レアリティ", "疑順", "降順")) and ("ー覧" in text or "一覧" in text))
     ):
         return "support_card_list"
+    if "育成ウマ" in text and ("一覧" in text or "ー覧" in text) and any(
+        mark in text for mark in ("絞", "り込み", "入手順", "レアリティ")
+    ):
+        return "character_list"
     if "育成ウマ" in text and any(mark in text for mark in ("才能開花", "覚醒", "ピース保管室", "一覧・解放", "一覧・解")):
         return "training_uma_menu"
     if _has_support_card_mark(text) and any(mark in text for mark in ("継承専用", "殿堂入り", "育成ウマ娘")):
@@ -57,8 +70,6 @@ def classify_uma_page(raw_text: str) -> str:
         return "hall_menu"
     if "登録数" in text and "RANK" in text.upper():
         return "hall_list"
-    if "育成ウマ娘" in text and ("一覧" in text or "ー覧" in text) and ("絞" in text or "り込み" in text):
-        return "character_list"
     if _has_support_card_mark(text) and any(mark in text for mark in ("強化編成", "保管室", "編成")):
         return "support_menu"
     if "持ち物" in text and ("プロフィール" in text or "トレーナー" in text):

@@ -17,6 +17,7 @@ from uma_assistant.domain.models import (
     RaceSchedulePreset,
     StaminaItemStock,
     SupportFormationPreset,
+    TrainerAbilityAutoPreset,
     utc_now,
 )
 from uma_assistant.domain.serialization import dataclass_from_dict, to_primitive
@@ -629,6 +630,49 @@ class FormationRepository:
     def delete_inheritance(self, preset_id: str) -> None:
         with self.database.transaction() as connection:
             connection.execute("DELETE FROM inheritance_formations WHERE preset_id = ?", (preset_id,))
+
+
+class TrainerAbilityPresetRepository:
+    def __init__(self, database: Database) -> None:
+        self.database = database
+
+    def save(self, preset: TrainerAbilityAutoPreset) -> None:
+        preset.updated_at = utc_now()
+        with self.database.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO trainer_ability_presets(preset_id, account_id, name, payload, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(preset_id) DO UPDATE SET
+                    account_id=excluded.account_id, name=excluded.name,
+                    payload=excluded.payload, updated_at=excluded.updated_at
+                """,
+                (preset.preset_id, preset.account_id, preset.name, _json(preset), _iso(preset.updated_at)),
+            )
+
+    def list(self, account_id: str | None = None) -> list[TrainerAbilityAutoPreset]:
+        with self.database.connection() as connection:
+            if account_id:
+                rows = connection.execute(
+                    "SELECT payload FROM trainer_ability_presets WHERE account_id = ? ORDER BY name COLLATE NOCASE",
+                    (account_id,),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT payload FROM trainer_ability_presets ORDER BY name COLLATE NOCASE"
+                ).fetchall()
+        return [dataclass_from_dict(TrainerAbilityAutoPreset, json.loads(row["payload"])) for row in rows]
+
+    def get(self, preset_id: str) -> TrainerAbilityAutoPreset | None:
+        with self.database.connection() as connection:
+            row = connection.execute(
+                "SELECT payload FROM trainer_ability_presets WHERE preset_id = ?", (preset_id,)
+            ).fetchone()
+        return dataclass_from_dict(TrainerAbilityAutoPreset, json.loads(row["payload"])) if row else None
+
+    def delete(self, preset_id: str) -> None:
+        with self.database.transaction() as connection:
+            connection.execute("DELETE FROM trainer_ability_presets WHERE preset_id = ?", (preset_id,))
 
 
 class LlmUsageRepository:

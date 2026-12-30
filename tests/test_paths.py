@@ -4,8 +4,10 @@ import shutil
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 from uma_assistant.runtime.paths import AppPaths
+from uma_assistant.runtime.resources import bundled_catalog_asset_path
 
 
 class AppPathsTests(unittest.TestCase):
@@ -74,6 +76,23 @@ class AppPathsTests(unittest.TestCase):
         )
         self.assertEqual(paths.root, app_root.resolve() / "data")
         self.assertEqual(paths.runtime_dir, app_root.resolve() / "runtime")
+
+    def test_bundled_asset_path_supports_installed_runtime_layout(self) -> None:
+        version_root = self.root / "install" / "runtime" / "0.1.1"
+        (version_root / "resources").mkdir(parents=True)
+        asset = version_root / "data" / "catalog-assets" / "support-cards" / "10001.png"
+        asset.parent.mkdir(parents=True)
+        asset.write_bytes(b"png")
+        with patch.dict(
+            "os.environ",
+            {"UMA_ASSISTANT_RESOURCES_DIR": str(version_root / "resources")},
+            clear=False,
+        ):
+            self.assertEqual(
+                bundled_catalog_asset_path("catalog-assets/support-cards/10001.png"),
+                asset.resolve(),
+            )
+            self.assertIsNone(bundled_catalog_asset_path("../outside.png"))
 
 
 if __name__ == "__main__":

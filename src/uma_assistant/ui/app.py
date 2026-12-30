@@ -35,7 +35,10 @@ from uma_assistant.domain.models import (
     StaminaItemStock,
     StaminaRecoveryPreset,
     SupportFormationPreset,
+    TrainerAbilityAutoPreset,
+    TrainerAbilityRule,
 )
+from uma_assistant.domain.trainer_abilities import TRAINER_ABILITY_DEFINITIONS
 from uma_assistant.service import AppService
 from uma_assistant.ui.card_grid import CardGridView, CardViewItem, TreeThumbnailLoader
 from uma_assistant.runtime.screenshots import save_bgra_bmp, save_bgra_png
@@ -359,8 +362,10 @@ class SelectionDropdown(tk.Frame):
         self._popup: tk.Toplevel | None = None
         self._popup_tree: ttk.Treeview | None = None
         self._popup_loader: TreeThumbnailLoader | None = None
+        self._popup_close_button: ttk.Button | None = None
         self._popup_filtered: list[DropdownOption] = []
         self._popup_search_var: tk.StringVar | None = None
+        self._outside_click_binding: tuple[tk.Misc, str] | None = None
         ttk.Label(self, text=label, style="Card.TLabel").pack(anchor="w", pady=(0, 4))
         self.button = tk.Button(
             self,
@@ -418,6 +423,13 @@ class SelectionDropdown(tk.Frame):
         header.pack(fill="x", padx=8, pady=7)
         ttk.Label(header, text="搜索", style="Card.TLabel").pack(side="left", padx=(0, 6))
         self._popup_search_var = tk.StringVar()
+        self._popup_close_button = ttk.Button(
+            header,
+            text="关闭",
+            style="Compact.TButton",
+            command=self.close_popup,
+        )
+        self._popup_close_button.pack(side="right", padx=(6, 0))
         search_entry = ttk.Entry(header, textvariable=self._popup_search_var)
         search_entry.pack(side="left", fill="x", expand=True)
         search_entry.bind("<KeyRelease>", lambda _event: self._populate_popup())
@@ -455,6 +467,10 @@ class SelectionDropdown(tk.Frame):
         tree.bind("<Escape>", lambda _event: self.close_popup())
         popup.bind("<Escape>", lambda _event: self.close_popup())
         popup.bind("<FocusOut>", lambda _event: self.after(100, self._check_popup_focus))
+        root = self.winfo_toplevel()
+        if self._outside_click_binding is None:
+            funcid = root.bind("<ButtonPress-1>", self._on_outside_click, add="+")
+            self._outside_click_binding = (root, funcid)
 
         self._popup = popup
         self._popup_tree = tree
@@ -525,7 +541,22 @@ class SelectionDropdown(tk.Frame):
         if focus is None or not str(focus).startswith(str(popup)):
             self.close_popup()
 
+    def _on_outside_click(self, event) -> None:
+        if self._popup is None or not self._popup.winfo_exists():
+            return
+        if event.widget is self.button:
+            return
+        self.close_popup()
+
     def close_popup(self) -> None:
+        binding = self._outside_click_binding
+        self._outside_click_binding = None
+        if binding is not None:
+            root, funcid = binding
+            try:
+                root.unbind("<ButtonPress-1>", funcid)
+            except tk.TclError:
+                pass
         loader = self._popup_loader
         self._popup_loader = None
         if loader is not None:
@@ -533,6 +564,7 @@ class SelectionDropdown(tk.Frame):
         popup = self._popup
         self._popup = None
         self._popup_tree = None
+        self._popup_close_button = None
         self._popup_filtered = []
         self._popup_search_var = None
         if popup is not None:
@@ -928,6 +960,250 @@ class FormDialog(simpledialog.Dialog):
         return True
 
 
+class TrainerAbilityPresetDialog(tk.Toplevel):
+    POLICY_LABELS = {
+        "点数不足时暂停育成": "pause",
+        "点数不足时关闭自动设定后继续": "disable_auto",
+    }
+
+    def __init__(self, parent, service: AppService, account_id: str, on_changed=None) -> None:
+        super().__init__(parent)
+        self.service = service
+        self.account_id = account_id
+        self.on_changed = on_changed
+        self.title("训练员能力自动发动预设")
+        self.geometry("820x650")
+        self.minsize(760, 580)
+        self.transient(parent)
+        self.configure(bg=COLORS["background"])
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self._preset_map: dict[str, str] = {}
+        self._loaded_id: str | None = None
+        self._ability_vars: dict[str, tk.BooleanVar] = {}
+
+        tk.Label(
+            self,
+            text="训练员能力自动发动预设",
+            bg=COLORS["background"],
+            fg=COLORS["text"],
+            font=("Microsoft YaHei UI", 15, "bold"),
+        ).pack(anchor="w", padx=22, pady=(18, 4))
+        tk.Label(
+            self,
+            text="在最终确认页核对自動設定 ON/OFF，并校验能力集合、点数、持续时间和结束时间。",
+            bg=COLORS["background"],
+            fg=COLORS["muted"],
+            font=("Microsoft YaHei UI", 9),
+        ).pack(anchor="w", padx=22, pady=(0, 12))
+
+        saved_bar = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        saved_bar.pack(fill="x", padx=22, pady=(0, 10))
+        ttk.Label(saved_bar, text="已保存预设", style="Card.TLabel").pack(side="left", padx=(12, 6), pady=10)
+        self.preset_combo = ttk.Combobox(saved_bar, state="readonly", width=38)
+        self.preset_combo.pack(side="left")
+        self.preset_combo.bind("<<ComboboxSelected>>", lambda _event: self._load_selected())
+        ttk.Button(saved_bar, text="新建", style="Compact.TButton", command=self._new_preset).pack(side="left", padx=(8, 2))
+        ttk.Button(saved_bar, text="删除", style="Compact.Danger.TButton", command=self._delete_selected).pack(side="left", padx=2)
+
+        detail = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
+        detail.pack(fill="both", expand=True, padx=22)
+        name_row = tk.Frame(detail, bg=COLORS["surface"])
+        name_row.pack(fill="x", padx=14, pady=(14, 8))
+        ttk.Label(name_row, text="预设名称", style="Card.TLabel").pack(side="left", padx=(0, 6))
+        self.name_var = tk.StringVar(value="训练员能力预设")
+        ttk.Entry(name_row, textvariable=self.name_var, width=32).pack(side="left")
+        self.enabled_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(name_row, text="启用自动发动预设", variable=self.enabled_var).pack(side="left", padx=(18, 0))
+
+        tk.Label(
+            detail,
+            text="对象能力",
+            bg=COLORS["surface"],
+            fg=COLORS["text"],
+            font=("Microsoft YaHei UI", 10, "bold"),
+        ).pack(anchor="w", padx=14, pady=(4, 6))
+        ability_frame = tk.Frame(detail, bg=COLORS["surface"])
+        ability_frame.pack(fill="x", padx=14, pady=(0, 8))
+        for column in range(2):
+            ability_frame.grid_columnconfigure(column, weight=1)
+        for index, definition in enumerate(TRAINER_ABILITY_DEFINITIONS):
+            variable = tk.BooleanVar(value=False)
+            variable.trace_add("write", lambda *_args: self._update_required_points())
+            self._ability_vars[definition.ability_id] = variable
+            checkbox = ttk.Checkbutton(
+                ability_frame,
+                text=f"{definition.display_name}  必要 {definition.required_points} pt · 有效 {definition.valid_minutes} 分",
+                variable=variable,
+            )
+            checkbox.grid(row=index // 2, column=index % 2, sticky="w", padx=12, pady=7)
+
+        settings_row = tk.Frame(detail, bg=COLORS["surface"])
+        settings_row.pack(fill="x", padx=14, pady=(4, 8))
+        ttk.Label(settings_row, text="自动发动窗口（分钟）", style="Card.TLabel").pack(side="left")
+        self.duration_var = tk.StringVar(value="60")
+        tk.Spinbox(
+            settings_row,
+            from_=10,
+            to=240,
+            increment=10,
+            textvariable=self.duration_var,
+            width=7,
+            relief="flat",
+            bg="white",
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        ).pack(side="left", padx=(6, 18))
+        ttk.Label(settings_row, text="点数不足策略", style="Card.TLabel").pack(side="left")
+        self.policy_var = tk.StringVar(value="点数不足时暂停育成")
+        ttk.Combobox(
+            settings_row,
+            textvariable=self.policy_var,
+            values=list(self.POLICY_LABELS),
+            state="readonly",
+            width=30,
+        ).pack(side="left", padx=6)
+
+        self.required_label = tk.Label(
+            detail,
+            text="所需能力点合计：0 pt",
+            bg=COLORS["surface"],
+            fg=COLORS["accent_dark"],
+            font=("Microsoft YaHei UI", 10, "bold"),
+        )
+        self.required_label.pack(anchor="w", padx=14, pady=(2, 4))
+        ttk.Label(
+            detail,
+            text="能力点不足时游戏会关闭自動設定。策略选择“暂停育成”时不会点击育成开始；“关闭自动设定后继续”会记录警告并按关闭状态继续。",
+            style="CardMuted.TLabel",
+            wraplength=740,
+            justify="left",
+        ).pack(anchor="w", padx=14, pady=(0, 8))
+
+        actions = tk.Frame(self, bg=COLORS["background"])
+        actions.pack(fill="x", padx=22, pady=14)
+        ttk.Button(actions, text="保存预设", style="Accent.TButton", command=self._save).pack(side="left")
+        self.status_label = ttk.Label(actions, text="", style="Muted.TLabel")
+        self.status_label.pack(side="left", padx=10)
+        ttk.Button(actions, text="关闭", command=self._close).pack(side="right")
+        self._reload_presets()
+        self.grab_set()
+
+    def _reload_presets(self, select_id: str | None = None) -> None:
+        presets = self.service.trainer_ability_presets.list(self.account_id)
+        self._preset_map = {f"{item.name} · {item.preset_id[-6:]}": item.preset_id for item in presets}
+        values = list(self._preset_map)
+        self.preset_combo.configure(values=values)
+        if select_id:
+            label = next((label for label, value in self._preset_map.items() if value == select_id), "")
+            if label:
+                self.preset_combo.set(label)
+                self._load_selected()
+                return
+        if values:
+            self.preset_combo.set(values[0])
+            self._load_selected()
+        else:
+            self.preset_combo.set("")
+            self._new_preset()
+
+    def _load_selected(self) -> None:
+        preset_id = self._preset_map.get(self.preset_combo.get())
+        preset = self.service.trainer_ability_presets.get(preset_id) if preset_id else None
+        if preset is None:
+            return
+        self._loaded_id = preset.preset_id
+        self.name_var.set(preset.name)
+        self.enabled_var.set(bool(preset.enabled))
+        self.duration_var.set(str(max(10, min(240, int(preset.duration_minutes or 60)))))
+        policy_label = next((label for label, value in self.POLICY_LABELS.items() if value == preset.insufficient_points_policy), "点数不足时暂停育成")
+        self.policy_var.set(policy_label)
+        selected = {rule.ability_id for rule in preset.selected_abilities}
+        for ability_id, variable in self._ability_vars.items():
+            variable.set(ability_id in selected)
+        self._update_required_points()
+
+    def _new_preset(self) -> None:
+        self._loaded_id = None
+        self.name_var.set("训练员能力预设")
+        self.enabled_var.set(False)
+        self.duration_var.set("60")
+        self.policy_var.set("点数不足时暂停育成")
+        for variable in self._ability_vars.values():
+            variable.set(False)
+        self._update_required_points()
+        self.status_label.configure(text="正在新建预设")
+
+    def _selected_definitions(self):
+        return [
+            definition
+            for definition in TRAINER_ABILITY_DEFINITIONS
+            if self._ability_vars[definition.ability_id].get()
+        ]
+
+    def _update_required_points(self) -> None:
+        total = sum(item.required_points for item in self._selected_definitions())
+        self.required_label.configure(text=f"所需能力点合计：{total} pt")
+
+    def _save(self) -> None:
+        name = self.name_var.get().strip()
+        if not name:
+            messagebox.showwarning("名称为空", "请填写训练员能力预设名称。", parent=self)
+            return
+        try:
+            duration = max(10, min(240, int(self.duration_var.get() or "60")))
+        except ValueError:
+            messagebox.showerror("持续时间无效", "持续时间必须是 10～240 的整数分钟。", parent=self)
+            return
+        selected = self._selected_definitions()
+        if self.enabled_var.get() and not selected:
+            messagebox.showwarning("未选择能力", "启用预设时至少选择一项训练员能力。", parent=self)
+            return
+        preset_id = self._loaded_id or f"trainer_ability_{uuid.uuid4().hex[:12]}"
+        preset = TrainerAbilityAutoPreset(
+            preset_id=preset_id,
+            account_id=self.account_id,
+            name=name,
+            enabled=bool(self.enabled_var.get()),
+            selected_abilities=[
+                TrainerAbilityRule(
+                    ability_id=item.ability_id,
+                    display_name=item.display_name,
+                    required_points=item.required_points,
+                    valid_minutes=item.valid_minutes,
+                )
+                for item in selected
+            ],
+            duration_minutes=duration,
+            required_total_points=sum(item.required_points for item in selected),
+            insufficient_points_policy=self.POLICY_LABELS.get(self.policy_var.get(), "pause"),
+        )
+        self.service.trainer_ability_presets.save(preset)
+        self._loaded_id = preset_id
+        self.status_label.configure(text=f"已保存：{name}（{preset.required_total_points} pt）")
+        self._reload_presets(select_id=preset_id)
+        if self.on_changed is not None:
+            self.on_changed()
+
+    def _delete_selected(self) -> None:
+        preset_id = self._preset_map.get(self.preset_combo.get())
+        if not preset_id:
+            return
+        if not messagebox.askyesno("删除预设", "确定删除选中的训练员能力预设吗？", parent=self):
+            return
+        self.service.trainer_ability_presets.delete(preset_id)
+        self._loaded_id = None
+        self._reload_presets()
+        if self.on_changed is not None:
+            self.on_changed()
+
+    def _close(self) -> None:
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.destroy()
+
+
 class FormationPage(BasePage):
     def __init__(self, parent, app):
         super().__init__(parent, app)
@@ -947,6 +1223,8 @@ class FormationPage(BasePage):
         self._last_support_account_id: str | None = None
         self._support_filter_job: str | None = None
         self._suppress_support_list_pick = False
+        self._trainer_ability_preset_map: dict[str, str] = {}
+        self._trainer_ability_label_by_id: dict[str, str] = {}
         self.header("编成方案", "账号库存扫描、支援卡编成、种马继承与比赛日程均在编成方案中维护。")
         bar = tk.Frame(self, bg=COLORS["surface"], highlightbackground=COLORS["border"], highlightthickness=1)
         bar.pack(fill="x", pady=(0, 12))
@@ -1480,7 +1758,7 @@ class FormationPage(BasePage):
         for column in range(4):
             form.grid_columnconfigure(column, weight=1 if column % 2 else 0)
 
-        def add_field(row: int, column: int, label: str, key: str, *, values: list[str] | None = None) -> None:
+        def add_field(row: int, column: int, label: str, key: str, *, values: list[str] | None = None):
             ttk.Label(form, text=label, style="Card.TLabel").grid(row=row, column=column, sticky="w", padx=(16, 6), pady=7)
             if values is not None:
                 widget = ttk.Combobox(form, textvariable=self.preset_vars[key], values=values, width=23)
@@ -1489,10 +1767,18 @@ class FormationPage(BasePage):
             else:
                 widget = ttk.Entry(form, textvariable=self.preset_vars[key], width=23)
             widget.grid(row=row, column=column + 1, sticky="ew", padx=(0, 14), pady=7)
+            return widget
 
         ttk.Label(form, text="比赛与技能预设", style="Section.TLabel").grid(row=0, column=0, columnspan=4, sticky="w", padx=16, pady=(18, 4))
         add_field(1, 0, "比赛日程预设", "race_schedule_preset_id", values=[""])
-        add_field(1, 2, "训练员能力预设 ID", "trainer_ability_preset_id")
+        self.preset_trainer_ability_combo = add_field(
+            1,
+            2,
+            "训练员能力预设",
+            "trainer_ability_preset_id",
+            values=[""],
+        )
+        self.preset_trainer_ability_combo.configure(state="readonly", width=20)
         add_field(2, 0, "闹钟技能方案 ID", "alarm_skill_preset_id")
         add_field(2, 2, "结局技能方案 ID", "ending_skill_preset_id")
         add_field(3, 0, "继承因子预设 ID", "inheritance_factor_preset_id")
@@ -1511,10 +1797,45 @@ class FormationPage(BasePage):
         ttk.Checkbutton(checks, text="启用体力恢复", variable=self.preset_vars["stamina_enabled"]).pack(side="left", padx=(0, 16))
         ttk.Checkbutton(checks, text="允许临时停止 Auto", variable=self.preset_vars["allow_stop_auto"]).pack(side="left")
         ttk.Button(form, text="保存比赛与技能预设", style="Accent.TButton", command=self._save_advanced_preset).grid(row=10, column=0, columnspan=2, sticky="w", padx=16, pady=(8, 18))
+        ttk.Button(
+            form,
+            text="管理训练员能力预设",
+            command=self._manage_trainer_ability_presets,
+        ).grid(row=10, column=2, columnspan=2, sticky="w", padx=16, pady=(8, 18))
 
     def _selected_preset_task(self) -> MultiRoundTask | None:
         task_id = getattr(self, "preset_task_map", {}).get(self.preset_task_combo.get())
         return self.service.tasks.get(task_id) if task_id else None
+
+    def _refresh_trainer_ability_presets(self, account_id: str | None) -> None:
+        presets = self.service.trainer_ability_presets.list(account_id) if account_id else []
+        self._trainer_ability_preset_map = {
+            f"{item.name} · {item.preset_id[-6:]}": item.preset_id
+            for item in presets
+        }
+        self._trainer_ability_label_by_id = {
+            preset_id: label for label, preset_id in self._trainer_ability_preset_map.items()
+        }
+        if hasattr(self, "preset_trainer_ability_combo"):
+            values = ["", *self._trainer_ability_preset_map]
+            self.preset_trainer_ability_combo.configure(values=values)
+            current = self.preset_vars["trainer_ability_preset_id"].get().strip()
+            if current in self._trainer_ability_label_by_id:
+                self.preset_vars["trainer_ability_preset_id"].set(self._trainer_ability_label_by_id[current])
+            elif current not in self._trainer_ability_preset_map:
+                self.preset_vars["trainer_ability_preset_id"].set("")
+
+    def _manage_trainer_ability_presets(self) -> None:
+        account_id = self._account_id()
+        if not account_id:
+            messagebox.showwarning("没有账号", "请先选择账号，再管理训练员能力预设。", parent=self)
+            return
+        TrainerAbilityPresetDialog(
+            self,
+            self.service,
+            account_id,
+            on_changed=lambda: self._refresh_trainer_ability_presets(account_id),
+        )
 
     def _load_advanced_preset(self) -> None:
         task = self._selected_preset_task()
@@ -1522,7 +1843,9 @@ class FormationPage(BasePage):
             return
         mapping = {
             "race_schedule_preset_id": task.race_schedule_preset_id,
-            "trainer_ability_preset_id": task.trainer_ability_preset_id,
+            "trainer_ability_preset_id": self._trainer_ability_label_by_id.get(
+                task.trainer_ability_preset_id, task.trainer_ability_preset_id
+            ),
             "alarm_skill_preset_id": task.alarm_skill_preset_id,
             "ending_skill_preset_id": task.ending_skill_preset_id,
             "inheritance_factor_preset_id": task.inheritance_factor_preset_id,
@@ -1563,7 +1886,10 @@ class FormationPage(BasePage):
                 no_item_policy=NoItemPolicy.STOP_BATCH if self.preset_vars["no_item_policy"].get() == "结束批次" else NoItemPolicy.PAUSE,
             )
             task.race_schedule_preset_id = self.preset_vars["race_schedule_preset_id"].get().strip()
-            task.trainer_ability_preset_id = self.preset_vars["trainer_ability_preset_id"].get().strip()
+            selected_trainer_ability = self.preset_vars["trainer_ability_preset_id"].get().strip()
+            task.trainer_ability_preset_id = self._trainer_ability_preset_map.get(
+                selected_trainer_ability, selected_trainer_ability
+            )
             task.alarm_skill_preset_id = self.preset_vars["alarm_skill_preset_id"].get().strip()
             task.ending_skill_preset_id = self.preset_vars["ending_skill_preset_id"].get().strip()
             task.inheritance_factor_preset_id = self.preset_vars["inheritance_factor_preset_id"].get().strip()
@@ -1683,6 +2009,7 @@ class FormationPage(BasePage):
 
     def _refresh_data(self) -> None:
         account_id = self._account_id()
+        self._refresh_trainer_ability_presets(account_id)
         if account_id != self._last_support_account_id:
             self.support_deck.clear_all()
             self._loaded_support_preset_id = None
@@ -2056,10 +2383,10 @@ class FormationPage(BasePage):
 
     def _scan(self, scan_type: str) -> None:
         account_id = self._account_id()
-        if scan_type != "support_cards" and not account_id:
-            messagebox.showwarning("没有账号", "请先到运行状态页登记当前账号。", parent=self)
-            return
         if scan_type == "race_schedule":
+            if not account_id:
+                messagebox.showwarning("没有账号", "请先在编成方案或运行状态页确定当前账号。", parent=self)
+                return
             result = self.service.scan_account_library(scan_type, account_id)
             details = "\n".join(f"· {item}" for item in result.errors)
             messagebox.showwarning("扫描暂停", result.message + (f"\n\n{details}" if details else ""), parent=self)
@@ -2068,11 +2395,11 @@ class FormationPage(BasePage):
             messagebox.showinfo("扫描进行中", "当前已有库存扫描任务在运行，请等待完成。", parent=self)
             return
         settings = self.service.settings()
-        if not settings.llm_scan_enabled or not settings.llm_use_library_scan:
+        if scan_type != "characters" and (not settings.llm_scan_enabled or not settings.llm_use_library_scan):
             messagebox.showwarning("需要视觉模型", "库存扫描按初星助手的只读列表模式运行，需要先在“助手设置 → AI 模型”启用资料库扫描。", parent=self)
             self.app.show_page("settings")
             return
-        if not settings.llm_base_url or not settings.llm_model:
+        if scan_type != "characters" and (not settings.llm_base_url or not settings.llm_model):
             messagebox.showwarning("模型未配置", "请先在“助手设置 → AI 模型”填写兼容地址和视觉模型名称。", parent=self)
             self.app.show_page("settings")
             return
@@ -2082,15 +2409,13 @@ class FormationPage(BasePage):
             messagebox.showwarning("无法开始扫描", str(exc), parent=self)
             return
         self.scan_in_progress = True
-        self.scan_status_label.configure(
-            text="扫描中… 自动确认账号并导航" if scan_type == "support_cards" else "扫描中… 只读模式"
-        )
+        self.scan_status_label.configure(text="扫描中… 自动确认账号并导航")
         self.scan_queue = queue.Queue()
 
         def worker() -> None:
             try:
-                if scan_type == "support_cards":
-                    result = self.service.run_automatic_support_card_scan(max_screens=600)
+                if scan_type in {"support_cards", "characters", "hall_of_fame"}:
+                    result = self.service.run_automatic_library_scan(scan_type, max_screens=600)
                 else:
                     result = self.service.run_inventory_scan(scan_type, account_id, max_screens=30)
                 self.scan_queue.put((result, None))
@@ -2140,7 +2465,7 @@ class FormationPage(BasePage):
             return
         report = self.service.import_inventory_scan(result, confirm=True)
         self.scan_status_label.configure(text=f"已导入 {report['imported']} 条")
-        self._refresh_data()
+        self.refresh()
 
 
 class DevicePage(BasePage):
@@ -3022,6 +3347,7 @@ class SettingsPage(BasePage):
             )
         }
         self.auto_reconnect = tk.BooleanVar(value=True)
+        self.auto_add_completed_hall = tk.BooleanVar(value=False)
         self.llm_scan_enabled = tk.BooleanVar(value=False)
         self.llm_use_library_scan = tk.BooleanVar(value=True)
         self.llm_use_account_identify = tk.BooleanVar(value=True)
@@ -3059,8 +3385,13 @@ class SettingsPage(BasePage):
         for row, (label, key) in enumerate([("重连间隔（秒）", "interval"), ("单次最长等待（秒）", "wait"), ("截图保留天数", "shots"), ("日志保留天数", "logs")], start=1):
             ttk.Label(card, text=label, style="Card.TLabel").grid(row=row, column=0, sticky="w", padx=18, pady=7)
             ttk.Entry(card, textvariable=self.vars[key], width=34).grid(row=row, column=1, sticky="w", padx=18, pady=7)
-        ttk.Label(card, text="保留策略用于后续自动清理；当前可在存储空间页手动清理分类目录。", style="CardMuted.TLabel").grid(row=5, column=0, columnspan=2, sticky="w", padx=18, pady=(4, 12))
-        ttk.Button(card, text="保存常规设置", style="Accent.TButton", command=lambda: self._save_settings("general")).grid(row=6, column=1, sticky="w", padx=18, pady=(0, 16))
+        ttk.Checkbutton(
+            card,
+            text="自动将育成任务完成的种马扫描后加入当前账户殿堂马娘库",
+            variable=self.auto_add_completed_hall,
+        ).grid(row=5, column=0, columnspan=2, sticky="w", padx=18, pady=(6, 8))
+        ttk.Label(card, text="保留策略用于后续自动清理；当前可在存储空间页手动清理分类目录。", style="CardMuted.TLabel").grid(row=6, column=0, columnspan=2, sticky="w", padx=18, pady=(4, 12))
+        ttk.Button(card, text="保存常规设置", style="Accent.TButton", command=lambda: self._save_settings("general")).grid(row=7, column=1, sticky="w", padx=18, pady=(0, 16))
 
     def _build_ai_tab(self) -> None:
         card = self._card(self.tab_ai)
@@ -3203,6 +3534,7 @@ class SettingsPage(BasePage):
         self.vars["scan_max_tokens"].set(str(settings.scan_max_tokens))
         self.vars["api_key_input"].set("")
         self.auto_reconnect.set(settings.auto_reconnect)
+        self.auto_add_completed_hall.set(settings.auto_add_completed_hall)
         self.llm_scan_enabled.set(settings.llm_scan_enabled)
         self.llm_use_library_scan.set(settings.llm_use_library_scan)
         self.llm_use_account_identify.set(settings.llm_use_account_identify)
@@ -3228,6 +3560,7 @@ class SettingsPage(BasePage):
                 settings.max_wait_seconds = max(5, int(self.vars["wait"].get() or "60"))
                 settings.screenshot_retention_days = max(1, int(self.vars["shots"].get() or "7"))
                 settings.log_retention_days = max(1, int(self.vars["logs"].get() or "7"))
+                settings.auto_add_completed_hall = bool(self.auto_add_completed_hall.get())
             if section in {"ai", "game"}:
                 settings.llm_scan_enabled = bool(self.llm_scan_enabled.get())
                 settings.llm_use_library_scan = bool(self.llm_use_library_scan.get())

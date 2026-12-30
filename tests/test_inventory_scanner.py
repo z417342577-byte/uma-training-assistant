@@ -5,7 +5,7 @@ import unittest
 import uuid
 from pathlib import Path
 
-from uma_assistant.devices.base import CapturedViewport
+from uma_assistant.devices.base import CapturedViewport, NormalizedPoint
 from uma_assistant.recognition.llm import LlmError
 from uma_assistant.recognition.image_analysis import VisualFingerprintIndex
 from uma_assistant.recognition.inventory_scanner import InventoryScanError, InventoryScanResult, VisionInventoryScanner
@@ -35,7 +35,14 @@ class FakeSequenceLlm:
         self.calls = []
 
     def complete_json(self, image_path, *, system_prompt, user_prompt, **kwargs):
-        self.calls.append({"system_prompt": system_prompt, "user_prompt": user_prompt, **kwargs})
+        self.calls.append(
+            {
+                "image_path": str(image_path),
+                "system_prompt": system_prompt,
+                "user_prompt": user_prompt,
+                **kwargs,
+            }
+        )
         response = self.responses.pop(0)
         if isinstance(response, Exception):
             raise response
@@ -50,6 +57,63 @@ class FakeDetailOcr:
             1058,
             [OcrLine("固有ホーナス"), OcrLine("サポト効果"), OcrLine("閉じる")],
         )
+
+
+class FakeMetaFactorOcr:
+    def __init__(self, responses=None) -> None:
+        self.responses = list(responses) if responses is not None else None
+
+    def recognize(self, image_path, *, language="ja", crop=None, scale=1.0):
+        if self.responses is not None:
+            lines = self.responses.pop(0)
+        else:
+            lines = [
+                OcrLine("ウマ娘詳細"),
+                OcrLine("継承"),
+                OcrLine("因子"),
+                OcrLine("スタミナ"),
+                OcrLine("Joy to the World"),
+                OcrLine("閉じる"),
+            ]
+        return OcrResult(
+            language,
+            300,
+            360,
+            lines,
+        )
+
+
+class FakeCurrentScreenBackend:
+    def __init__(self, screen: str = "detail_inheritance") -> None:
+        self.screen = screen
+        self.taps = []
+        self.capture_count = 0
+
+    def capture_game_viewport(self):
+        width, height = 640, 360
+        self.capture_count += 1
+        data = bytearray([80, 150, 220, 255]) * (width * height)
+        if self.screen == "detail_inheritance":
+            self._fill_patch(data, width, height, 0.288, 0.430, (8, 204, 127, 255))
+        elif self.screen == "result":
+            self._fill_patch(data, width, height, 0.421, 0.416, (238, 235, 238, 255), radius=18)
+        return CapturedViewport(width, height, width * 4, "BGRA", bytes(data))
+
+    @staticmethod
+    def _fill_patch(data, width, height, x_norm, y_norm, bgra, radius=10):
+        center_x = round((width - 1) * x_norm)
+        center_y = round((height - 1) * y_norm)
+        for y in range(max(0, center_y - radius), min(height, center_y + radius + 1)):
+            for x in range(max(0, center_x - radius), min(width, center_x + radius + 1)):
+                offset = (y * width + x) * 4
+                data[offset : offset + 4] = bytes(bgra)
+
+    def tap(self, point):
+        self.taps.append((point.x, point.y))
+        if self.screen == "result" and abs(point.x - 0.421) < 0.02 and abs(point.y - 0.416) < 0.02:
+            self.screen = "detail_skill"
+        elif self.screen == "detail_skill" and abs(point.x - 0.288) < 0.02 and abs(point.y - 0.430) < 0.02:
+            self.screen = "detail_inheritance"
 
 
 class InventoryScannerTests(unittest.TestCase):
@@ -123,6 +187,234 @@ class InventoryScannerTests(unittest.TestCase):
         self.assertEqual(result.records[0]["display_name"], "スペシャルウィーク")
         self.assertEqual(result.records[0]["variant"], "[スペシャルドリーマー]")
         self.assertIn("皮肤/衣装标题", llm.calls[0]["system_prompt"])
+
+    def test_character_avatar_scan_scrolls_deduplicates_and_stops_at_end(self) -> None:
+        from uma_assistant.recognition.character_avatars import CharacterAvatarMatch
+
+        class EventLog:
+            def __init__(self) -> None:
+                self.entries = []
+
+            def write(self, kind, message, **details):
+                self.entries.append((kind, message, details))
+
+        class AvatarBackend:
+            def __init__(self) -> None:
+                self.drags = []
+                self.page = 0
+
+            def capture_game_viewport(self):
+                marker = 40 + self.page * 30
+                return CapturedViewport(
+                    640,
+                    360,
+                    640 * 4,
+                    "BGRA",
+                    bytes([120, 60, marker, 255]) * (640 * 360),
+                )
+
+            def drag(self, start, end, duration_ms=300):
+                self.drags.append((start, end, duration_ms))
+                if self.page < 2:
+                    self.page += 1
+
+        class FakeAvatarMatcher:
+            available_count = 278
+
+            def match(self, tile):
+                marker = int(tile[0, 0, 2])
+                card_id = {40: "105101", 70: "105102", 100: "105103"}.get(marker, "")
+                if not card_id:
+                    return None
+                return CharacterAvatarMatch(
+                    card_id=card_id,
+                    dress_id=card_id,
+                    character_name=f"ニシノフラワー{card_id[-1]}",
+                    title=f"[ティアード・ペタル{card_id[-1]}]",
+                    canonical_name=f"[ティアード・ペタル{card_id[-1]}] ニシノフラワー{card_id[-1]}",
+                    local_image=f"catalog-assets/character-cards/{card_id}.png",
+                    score=20.0,
+                    second_score=4.0,
+                )
+
+        backend = AvatarBackend()
+        events = EventLog()
+        scanner = VisionInventoryScanner(
+            None,
+            max_screens=10,
+            no_new_limit=2,
+            settle_seconds=0,
+            character_avatar_matcher=FakeAvatarMatcher(),
+            event_log=events,
+        )
+        result = scanner.scan("characters", "acc_1", backend, self.root / "screens")
+        self.assertEqual(len(result.records), 3)
+        self.assertEqual(result.records[0]["item_id"], "105101")
+        self.assertEqual(result.records[0]["display_name"], "ニシノフラワー1")
+        self.assertEqual(result.records[0]["variant"], "[ティアード・ペタル1]")
+        self.assertEqual(result.records[0]["metadata"]["source"], "avatar_catalog_match")
+        self.assertEqual([item["metadata"]["screen"] for item in result.records], [1, 2, 3])
+        self.assertEqual(result.screens, 5)
+        self.assertEqual(result.stopped_reason, "no_new_avatars")
+        self.assertEqual(len(backend.drags), 4)
+        start, end, duration_ms = backend.drags[0]
+        self.assertAlmostEqual(start.x, 0.28)
+        self.assertAlmostEqual(start.y, 0.68)
+        self.assertAlmostEqual(end.x, 0.28)
+        self.assertAlmostEqual(end.y, 0.36)
+        self.assertEqual(duration_ms, 500)
+        drag_events = [entry for entry in events.entries if entry[0] == "inventory_scan.character_avatar_drag"]
+        self.assertEqual(len(drag_events), 4)
+        self.assertEqual(drag_events[0][2]["start"], [0.28, 0.68])
+        self.assertEqual(drag_events[0][2]["end"], [0.28, 0.36])
+
+    def test_character_avatar_drag_points_are_clamped_inside_grid(self) -> None:
+        box = (0.13, 0.08, 0.31, 0.67)
+        top_left = VisionInventoryScanner._clamp_box_point(NormalizedPoint(-0.2, -0.2), box)
+        bottom_right = VisionInventoryScanner._clamp_box_point(NormalizedPoint(0.95, 0.95), box)
+        self.assertGreaterEqual(top_left.x, 0.138)
+        self.assertGreaterEqual(top_left.y, 0.088)
+        self.assertLessEqual(bottom_right.x, 0.432)
+        self.assertLessEqual(bottom_right.y, 0.742)
+
+    def test_hall_scan_reads_inheritance_factors_and_uses_arrow(self) -> None:
+        backend = FakeBackend()
+        detail = {
+            "page_type": "uma_detail",
+            "hall_of_fame": {
+                "display_name": "ナリタトップロード",
+                "variant": "[Celestial Road]",
+                "rank": "UF6",
+                "rating": 52155,
+                "factors": [
+                    {"name": "スピード", "stars": 2, "kind": "blue"},
+                    {"name": "Joy to the World", "stars": 3, "kind": "green"},
+                ],
+            },
+        }
+        llm = FakeSequenceLlm([detail, detail])
+        result = VisionInventoryScanner(llm, settle_seconds=0).scan(
+            "hall_of_fame", "acc_1", backend, self.root / "screens"
+        )
+        self.assertEqual(len(result.records), 1)
+        record = result.records[0]
+        self.assertEqual(record["display_name"], "ナリタトップロード")
+        self.assertEqual(record["variant"], "[Celestial Road]")
+        self.assertEqual(record["rating"], 52155)
+        self.assertEqual([factor["name"] for factor in record["factors"]], ["スピード", "Joy to the World"])
+        self.assertEqual(record["factors"][1]["stars"], 3)
+        self.assertEqual(result.stopped_reason, "repeated_entry_or_end")
+        self.assertEqual(len(backend.taps), 5)
+        self.assertAlmostEqual(backend.taps[0][0], 0.17)
+        self.assertAlmostEqual(backend.taps[0][1], 0.18)
+        self.assertAlmostEqual(backend.taps[1][0], 0.288)
+        self.assertAlmostEqual(backend.taps[1][1], 0.448)
+        self.assertAlmostEqual(backend.taps[2][0], 0.432)
+        self.assertAlmostEqual(backend.taps[2][1], 0.347)
+        self.assertAlmostEqual(backend.taps[-1][0], 0.289)
+        self.assertAlmostEqual(backend.taps[-1][1], 0.936)
+
+    def test_meta_factor_detail_scans_current_uma_without_navigation(self) -> None:
+        backend = FakeCurrentScreenBackend()
+        llm = FakeSequenceLlm(
+            [
+                {
+                    "page_type": "uma_detail",
+                    "hall_of_fame": {
+                        "display_name": "ナリタトップロード",
+                        "variant": "[Celestial Road]",
+                        "rank": "UF6",
+                        "rating": 54781,
+                        "factors": [
+                            {"name": "スタミナ", "stars": 2, "kind": "blue"},
+                            {"name": "Joy to the World", "stars": 3, "kind": "green"},
+                            {"name": "大阪杯", "stars": 3, "kind": "white"},
+                        ],
+                    },
+                }
+            ]
+        )
+        scanner = VisionInventoryScanner(
+            llm,
+            settle_seconds=0,
+            ocr_engine=FakeMetaFactorOcr(),
+            model_name="vision-test",
+        )
+        result = scanner.scan_completed_training_horse("acc_1", backend, self.root / "screens")
+        self.assertEqual(result.screens, 1)
+        self.assertEqual(result.stopped_reason, "completed")
+        self.assertEqual(len(result.records), 1)
+        record = result.records[0]
+        self.assertEqual(record["display_name"], "ナリタトップロード")
+        self.assertEqual(record["variant"], "[Celestial Road]")
+        self.assertEqual(record["rating"], 54781)
+        self.assertEqual(record["metadata"]["detail_source"], "training_meta_factor_detail")
+        self.assertEqual(record["factors"][1]["name"], "Joy to the World")
+        self.assertEqual(record["factors"][2]["stars"], 3)
+        self.assertIn("元因子选择后", llm.calls[0]["system_prompt"])
+        self.assertIn("ウマ娘詳細", llm.calls[0]["user_prompt"])
+        self.assertTrue(llm.calls[0]["image_path"].endswith("scan-completed-uma-detail-crop.png"))
+        self.assertEqual(backend.taps, [])
+
+    def test_meta_factor_scan_rejects_unrelated_screen(self) -> None:
+        class HomeOcr:
+            def recognize(self, image_path, *, language="ja", crop=None, scale=1.0):
+                return OcrResult(language, 300, 360, [OcrLine("ホーム"), OcrLine("育成")])
+
+        backend = FakeCurrentScreenBackend(screen="home")
+        llm = FakeSequenceLlm(
+            [
+                {"page_type": "unknown", "hall_of_fame": None},
+                {"page_type": "unknown", "hall_of_fame": None},
+            ]
+        )
+        scanner = VisionInventoryScanner(
+            llm,
+            settle_seconds=0,
+            ocr_engine=HomeOcr(),
+            parse_attempts=2,
+        )
+        result = scanner.scan_completed_training_horse("acc_1", backend, self.root / "screens")
+        self.assertEqual(result.records, [])
+        self.assertEqual(result.stopped_reason, "could_not_open_meta_factor_detail")
+        self.assertIn("未能进入元因子选择后的马娘详细继承页", result.warnings[0])
+        self.assertEqual(backend.taps, [])
+
+    def test_meta_factor_scan_recovers_from_result_screen_via_detail_and_inheritance(self) -> None:
+        backend = FakeCurrentScreenBackend(screen="result")
+        llm = FakeSequenceLlm(
+            [
+                {
+                    "page_type": "uma_detail",
+                    "hall_of_fame": {
+                        "display_name": "ナリタトップロード",
+                        "variant": "[Celestial Road]",
+                        "rank": "UF6",
+                        "rating": 54781,
+                        "factors": [{"name": "スタミナ", "stars": 2, "kind": "blue"}],
+                    },
+                }
+            ]
+        )
+        ocr = FakeMetaFactorOcr(
+            [
+                [OcrLine("評価点"), OcrLine("54,781"), OcrLine("次へ")],
+                [OcrLine("ウマ娘詳細"), OcrLine("スキル"), OcrLine("育成情報"), OcrLine("閉じる")],
+                [OcrLine("ウマ娘詳細"), OcrLine("継承"), OcrLine("因子"), OcrLine("閉じる")],
+            ]
+        )
+        scanner = VisionInventoryScanner(llm, settle_seconds=0, ocr_engine=ocr)
+        result = scanner.scan_completed_training_horse("acc_1", backend, self.root / "screens")
+        self.assertEqual(result.stopped_reason, "completed")
+        self.assertEqual(len(result.records), 1)
+        self.assertEqual(result.records[0]["metadata"]["detail_source"], "training_meta_factor_detail")
+        self.assertEqual(result.screens, 3)
+        self.assertEqual(backend.capture_count, 3)
+        self.assertEqual(len(backend.taps), 2)
+        self.assertAlmostEqual(backend.taps[0][0], 0.421)
+        self.assertAlmostEqual(backend.taps[0][1], 0.416)
+        self.assertAlmostEqual(backend.taps[1][0], 0.288)
+        self.assertAlmostEqual(backend.taps[1][1], 0.430)
 
     def test_accepts_alias_response_keys_and_visual_descriptions(self) -> None:
         backend = FakeBackend()
@@ -314,6 +606,30 @@ class InventoryScannerTests(unittest.TestCase):
         cards = service.account_library.list_support_cards(account_id)
         self.assertEqual(cards[0].card_id, "scan_support_1")
         self.assertEqual(cards[0].limit_break, 4)
+        hall_result = InventoryScanResult(
+            scan_type="hall_of_fame",
+            account_id=account_id,
+            records=[
+                {
+                    "entry_id": "hall_1",
+                    "display_name": "ナリタトップロード",
+                    "variant": "[Celestial Road]",
+                    "rank": "UF6",
+                    "rating": 52155,
+                    "scenario": "",
+                    "factors": [{"name": "スピード", "stars": 2, "kind": "blue"}],
+                    "fingerprint": "",
+                    "metadata": {"source": "avatar_catalog_match"},
+                }
+            ],
+            screens=1,
+            stopped_reason="completed",
+        )
+        hall_report = service.import_inventory_scan(hall_result, confirm=True)
+        self.assertEqual(hall_report["imported"], 1)
+        hall_entries = service.account_library.list_hall_of_fame(account_id)
+        self.assertEqual(hall_entries[0].factors[0]["name"], "スピード")
+        self.assertEqual(hall_entries[0].factors[0]["stars"], 2)
 
 
 if __name__ == "__main__":

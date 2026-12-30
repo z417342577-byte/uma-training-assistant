@@ -3,6 +3,8 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import ttk
 
+from PIL import Image, ImageDraw, ImageTk
+
 COLORS = {
     "background": "#FAF6F1",
     "surface": "#FFFDF9",
@@ -19,6 +21,39 @@ COLORS = {
     "danger": "#C53D3D",
     "border": "#E9DDD0",
 }
+
+
+def _checkbox_icon(root: tk.Misc, *, checked: bool, enabled: bool) -> ImageTk.PhotoImage:
+    scale = 4
+    image = Image.new("RGBA", (18 * scale, 18 * scale), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    if checked and enabled:
+        background = COLORS["accent"]
+        outline = COLORS["accent_dark"]
+        mark = "white"
+    elif checked:
+        background = "#D7CBC0"
+        outline = "#BFB1A5"
+        mark = "#F8F4EF"
+    elif enabled:
+        background = "white"
+        outline = "#B9A99D"
+        mark = ""
+    else:
+        background = "#F1ECE6"
+        outline = "#D9CFC5"
+        mark = ""
+    draw.rounded_rectangle(
+        (8, 8, 63, 63),
+        radius=9,
+        fill=background,
+        outline=outline,
+        width=4,
+    )
+    if mark:
+        draw.line(((19, 37), (31, 49), (54, 23)), fill=mark, width=8, joint="curve")
+    image = image.resize((18, 18), Image.Resampling.LANCZOS)
+    return ImageTk.PhotoImage(image, master=root)
 
 
 def configure_styles(root: tk.Tk) -> None:
@@ -50,7 +85,52 @@ def configure_styles(root: tk.Tk) -> None:
     style.configure("Danger.TButton", background="#F6DEDE", foreground=COLORS["danger"])
     style.configure("TEntry", padding=7, fieldbackground="white")
     style.configure("TCombobox", padding=6, fieldbackground="white")
-    style.configure("TCheckbutton", background=COLORS["surface"], foreground=COLORS["text"])
+    checkbox_icons = (
+        _checkbox_icon(root, checked=False, enabled=True),
+        _checkbox_icon(root, checked=True, enabled=True),
+        _checkbox_icon(root, checked=False, enabled=False),
+        _checkbox_icon(root, checked=True, enabled=False),
+    )
+    root._uma_checkbox_icons = checkbox_icons
+    if "Warm.Checkbutton.indicator" not in style.element_names():
+        style.element_create(
+            "Warm.Checkbutton.indicator",
+            "image",
+            checkbox_icons[0],
+            ("selected", checkbox_icons[1]),
+            ("disabled", checkbox_icons[2]),
+            ("selected", "disabled", checkbox_icons[3]),
+            border=0,
+            sticky="w",
+        )
+    style.layout(
+        "TCheckbutton",
+        [
+            (
+                "Checkbutton.padding",
+                {
+                    "sticky": "nswe",
+                    "children": [
+                        ("Warm.Checkbutton.indicator", {"side": "left", "sticky": ""}),
+                        (
+                            "Checkbutton.focus",
+                            {
+                                "side": "left",
+                                "sticky": "w",
+                                "children": [("Checkbutton.label", {"sticky": "nswe"})],
+                            },
+                        ),
+                    ],
+                },
+            )
+        ],
+    )
+    style.configure("TCheckbutton", background=COLORS["surface"], foreground=COLORS["text"], padding=(0, 3))
+    style.map(
+        "TCheckbutton",
+        background=[("active", COLORS["surface"])],
+        foreground=[("disabled", COLORS["muted"])],
+    )
     style.configure("Treeview", background="white", fieldbackground="white", rowheight=32, bordercolor=COLORS["border"])
     style.configure("SupportCard.Treeview", background="white", fieldbackground="white", rowheight=52, bordercolor=COLORS["border"])
     style.configure("Treeview.Heading", background="#F0E9E1", foreground=COLORS["text"], font=("Microsoft YaHei UI", 9, "bold"))

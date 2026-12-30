@@ -42,6 +42,22 @@ class UmaPageClassifierTests(unittest.TestCase):
             classify_uma_page("育成ウマ娘 才能開花 覚醒 ピース保管室 一覧・解放"),
             "training_uma_menu",
         )
+        self.assertEqual(
+            classify_uma_page("育成ウマ娘一覧・解放 絞り込み:OFF 入手順 降順"),
+            "character_list",
+        )
+        self.assertEqual(
+            classify_uma_page("殿堂入りウマ娘 チーム編成 特別移籍"),
+            "hall_menu",
+        )
+        self.assertEqual(
+            classify_uma_page("殿堂入りウマ娘一覧 登録数 396/540 RANK"),
+            "hall_list",
+        )
+        self.assertEqual(
+            classify_uma_page("ウマ娘詳細 スキル 継承 育成情報 閉じる"),
+            "uma_detail",
+        )
 
 
 class GamePageNavigatorTests(unittest.TestCase):
@@ -57,6 +73,14 @@ class GamePageNavigatorTests(unittest.TestCase):
         self.assertEqual(
             GamePageNavigator.combine_page_evidence("home", "support_menu", 0.60),
             "home",
+        )
+        self.assertEqual(
+            GamePageNavigator.combine_page_evidence("profile", "home_menu", 0.9774),
+            "profile",
+        )
+        self.assertEqual(
+            GamePageNavigator.combine_page_evidence("character_list", "home_menu", 0.98),
+            "character_list",
         )
 
     def _navigator(self, pages: list[str], clicks: FakeNavigationExecutor):
@@ -104,6 +128,40 @@ class GamePageNavigatorTests(unittest.TestCase):
                 "navigation.home_menu.open_formation",
                 "navigation.training.open_support",
                 "navigation.support.open_list",
+            ],
+        )
+
+    def test_navigation_to_character_list_uses_uma_list_route(self) -> None:
+        clicks = FakeNavigationExecutor()
+        navigator = self._navigator(
+            ["profile", "home_menu", "training_menu", "training_uma_menu", "character_list"],
+            clicks,
+        )
+        self.assertEqual(navigator.goto_character_list().page, "character_list")
+        self.assertEqual(
+            [action for action, _page in clicks.clicks],
+            [
+                "navigation.profile.home",
+                "navigation.home_menu.open_formation",
+                "navigation.training.open_uma",
+                "navigation.training_uma.open_list",
+            ],
+        )
+
+    def test_navigation_to_hall_list_uses_hall_menu_route(self) -> None:
+        clicks = FakeNavigationExecutor()
+        navigator = self._navigator(
+            ["profile", "home_menu", "training_menu", "hall_menu", "hall_list"],
+            clicks,
+        )
+        self.assertEqual(navigator.goto_hall_list().page, "hall_list")
+        self.assertEqual(
+            [action for action, _page in clicks.clicks],
+            [
+                "navigation.profile.home",
+                "navigation.home_menu.open_formation",
+                "navigation.training.open_hall",
+                "navigation.hall_menu.open_list",
             ],
         )
 

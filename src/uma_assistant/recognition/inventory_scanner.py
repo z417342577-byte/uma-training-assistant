@@ -11,7 +11,13 @@ from typing import Any
 from uma_assistant.devices.base import NormalizedPoint
 from uma_assistant.domain.layout import display_mode_label, normalize_display_mode
 from uma_assistant.recognition.image_analysis import captured_to_bgr, crop_region, difference_hash
-from uma_assistant.recognition.uma_pages import classify_uma_page, compact_ocr_text, is_support_detail_text, normalize_ocr_marks
+from uma_assistant.recognition.uma_pages import (
+    classify_uma_page,
+    compact_ocr_text,
+    is_support_detail_text,
+    is_uma_detail_text,
+    normalize_ocr_marks,
+)
 from uma_assistant.runtime.screenshots import crop_rgb_png, save_bgra_png
 from uma_assistant.runtime.control import RunStopped
 
@@ -45,6 +51,19 @@ SUPPORT_NEXT_ARROW_TARGET = NormalizedPoint(0.429, 0.201)
 SUPPORT_DETAIL_CLOSE_TARGET = NormalizedPoint(0.276, 0.923)
 SUPPORT_DETAIL_CROP = (0.115, 0.04, 0.36, 0.90)
 SUPPORT_DETAIL_ART_CROP = (0.14, 0.11, 0.105, 0.21)
+HALL_FIRST_CARD_TARGET = NormalizedPoint(0.17, 0.18)
+HALL_INHERITANCE_TAB_TARGET = NormalizedPoint(0.288, 0.448)
+HALL_NEXT_ARROW_TARGET = NormalizedPoint(0.432, 0.347)
+HALL_DETAIL_CLOSE_TARGET = NormalizedPoint(0.289, 0.936)
+HALL_DETAIL_CROP = (0.125, 0.04, 0.33, 0.92)
+TRAINING_RESULT_DETAIL_TARGET = NormalizedPoint(0.421, 0.416)
+TRAINING_DETAIL_INHERITANCE_TAB_TARGET = NormalizedPoint(0.288, 0.430)
+TRAINING_DETAIL_CROP = (0.13, 0.02, 0.315, 0.935)
+CHARACTER_GRID_COLUMN_FRACTIONS = (0.125, 0.315, 0.505, 0.70, 0.89)
+CHARACTER_GRID_ROW_FRACTIONS = (0.125, 0.31, 0.49, 0.67, 0.855)
+CHARACTER_SCAN_DRAG_START = NormalizedPoint(0.28, 0.68)
+CHARACTER_SCAN_DRAG_END = NormalizedPoint(0.28, 0.36)
+CHARACTER_SCAN_DRAG_DURATION_MS = 500
 
 
 @dataclass(slots=True)
@@ -83,6 +102,7 @@ class VisionInventoryScanner:
         event_log=None,
         control=None,
         fingerprint_index=None,
+        character_avatar_matcher=None,
         display_mode: str = "landscape",
         max_tokens: int = 1600,
     ) -> None:
@@ -100,6 +120,7 @@ class VisionInventoryScanner:
         self.event_log = event_log
         self.control = control
         self.fingerprint_index = fingerprint_index
+        self.character_avatar_matcher = character_avatar_matcher
         self.display_mode = normalize_display_mode(display_mode)
         self.max_tokens = min(8192, max(256, int(max_tokens)))
         if self.display_mode == "portrait" and self.ui_pack is None:
@@ -136,6 +157,21 @@ class VisionInventoryScanner:
             raise InventoryScanError(f"缺少{display_mode_label(self.display_mode)} UI 素材包区域")
         return default
 
+    @staticmethod
+    def _clamp_box_point(
+        point: NormalizedPoint,
+        box: tuple[float, float, float, float],
+        *,
+        margin: float = 0.008,
+    ) -> NormalizedPoint:
+        x, y, width, height = box
+        margin_x = min(max(0.0, margin), width / 4)
+        margin_y = min(max(0.0, margin), height / 4)
+        return NormalizedPoint(
+            min(max(point.x, x + margin_x), x + width - margin_x),
+            min(max(point.y, y + margin_y), y + height - margin_y),
+        )
+
     def _click(self, backend, name: str, default: tuple[float, float], label: str, expected_page: str = "") -> None:
         point = self._point(name, default)
         if self.click_executor is not None:
@@ -160,6 +196,8 @@ class VisionInventoryScanner:
                 str(entry.get("rarity", "")),
                 str(entry.get("variant", "")),
                 str(entry.get("card_type", "")),
+                str(entry.get("rank", "")),
+                str(entry.get("rating", "")),
             ]
         )
         return f"scan_{scan_type}_{hashlib.sha1(basis.encode('utf-8')).hexdigest()[:12]}"
@@ -223,6 +261,7 @@ class VisionInventoryScanner:
                 "limit_break": max(0, self._int(limit_break)),
             }
         if scan_type == "hall_of_fame":
+            factors = [dict(item) for item in entry.get("factors", []) if isinstance(item, dict)]
             return {
                 **common,
                 "entry_id": str(entry.get("entry_id", "")).strip() or self._generated_id(scan_type, entry),
@@ -230,6 +269,7 @@ class VisionInventoryScanner:
                 "rank": str(entry.get("rank", "")).strip(),
                 "rating": max(0, self._int(entry.get("rating"))),
                 "scenario": str(entry.get("scenario", "")).strip(),
+                "factors": factors,
             }
         return None
 
@@ -310,6 +350,10 @@ class VisionInventoryScanner:
             raise ValueError(f"不支持的库存扫描类型：{scan_type}")
         if scan_type == "support_cards":
             return self._scan_support_card_details(account_id, backend, screenshots_dir)
+        if scan_type == "hall_of_fame":
+            return self._scan_hall_of_fame_details(account_id, backend, screenshots_dir)
+        if scan_type == "characters" and self.character_avatar_matcher is not None:
+            return self._scan_character_avatars(account_id, backend, screenshots_dir)
         spec = SCAN_SPECS[scan_type]
         result = InventoryScanResult(scan_type=scan_type, account_id=account_id)
         seen: dict[str, dict[str, Any]] = {}
@@ -377,6 +421,133 @@ class VisionInventoryScanner:
             result.stopped_reason = "max_screens"
         result.finished_at = datetime.now(timezone.utc).isoformat()
         return result
+
+    def _scan_character_avatars(
+        self,
+        account_id: str,
+        backend,
+        screenshots_dir: str | Path,
+    ) -> InventoryScanResult:
+        result = InventoryScanResult(scan_type="characters", account_id=account_id)
+        matcher = self.character_avatar_matcher
+        if matcher is None or getattr(matcher, "available_count", 0) <= 0:
+            raise InventoryScanError(
+                "本地育成马娘头像目录不可用，请先运行 scripts/fetch_character_cards.py 下载头像"
+            )
+        directory = Path(screenshots_dir)
+        grid = self._box("character_list.grid", (0.13, 0.08, 0.31, 0.67))
+        grid_x, grid_y, grid_w, grid_h = grid
+        column_span = (CHARACTER_GRID_COLUMN_FRACTIONS[-1] - CHARACTER_GRID_COLUMN_FRACTIONS[0]) / (
+            len(CHARACTER_GRID_COLUMN_FRACTIONS) - 1
+        )
+        row_span = (CHARACTER_GRID_ROW_FRACTIONS[-1] - CHARACTER_GRID_ROW_FRACTIONS[0]) / (
+            len(CHARACTER_GRID_ROW_FRACTIONS) - 1
+        )
+        seen: set[str] = set()
+        no_new = 0
+        previous_grid_hash = ""
+        for screen_index in range(self.max_screens):
+            self._checkpoint(f"character_avatar:screen:{screen_index + 1}")
+            captured = backend.capture_game_viewport()
+            screenshot = save_bgra_png(
+                directory / f"scan-characters-avatar-{screen_index + 1:03d}.png",
+                captured,
+            )
+            result.screenshots.append(str(screenshot))
+            result.screens += 1
+            bgr = captured_to_bgr(captured)
+            height, width = bgr.shape[:2]
+            grid_hash = difference_hash(crop_region(bgr, grid))
+            page_changed = None if not previous_grid_hash else grid_hash != previous_grid_hash
+            crop_w = max(48, int(round(width * grid_w * column_span * 0.97)))
+            crop_h = max(48, int(round(height * grid_h * row_span * 0.78)))
+            added = 0
+            screen_matches = 0
+            for row_fraction in CHARACTER_GRID_ROW_FRACTIONS:
+                for column_fraction in CHARACTER_GRID_COLUMN_FRACTIONS:
+                    center_x = (grid_x + grid_w * column_fraction) * width
+                    center_y = (grid_y + grid_h * row_fraction) * height
+                    left = int(round(center_x - crop_w / 2))
+                    top = int(round(center_y - crop_h / 2))
+                    right = left + crop_w
+                    bottom = top + crop_h
+                    if left < 0 or top < 0 or right > width or bottom > height:
+                        continue
+                    match = matcher.match(bgr[top:bottom, left:right])
+                    if match is None or not match.card_id or match.card_id in seen:
+                        continue
+                    seen.add(match.card_id)
+                    screen_matches += 1
+                    result.records.append(
+                        {
+                            "item_id": match.card_id,
+                            "display_name": match.character_name,
+                            "rarity": "",
+                            "variant": match.title,
+                            "limit_break": 0,
+                            "fingerprint": "",
+                            "metadata": {
+                                "source": "avatar_catalog_match",
+                                "catalog_card_id": match.card_id,
+                                "dress_id": match.dress_id,
+                                "canonical_name": match.canonical_name,
+                                "local_image": match.local_image,
+                                "match_score": round(match.score, 3),
+                                "second_score": round(match.second_score, 3),
+                                "screen": screen_index + 1,
+                            },
+                        }
+                    )
+                    added += 1
+            self._event(
+                "inventory_scan.character_avatar_screen",
+                "育成马娘头像目录比对完成",
+                screen=screen_index + 1,
+                matched=screen_matches,
+                added=added,
+                total=len(result.records),
+                page_changed=page_changed,
+            )
+            no_new = no_new + 1 if added == 0 else 0
+            if no_new >= self.no_new_limit:
+                result.stopped_reason = "no_new_avatars"
+                break
+            if screen_index + 1 >= self.max_screens:
+                result.stopped_reason = "max_screens"
+                break
+            self._checkpoint(f"character_avatar:before_scroll:{screen_index + 1}")
+            drag_start = self._clamp_box_point(
+                self._point(
+                    "character_list.scroll_start",
+                    (CHARACTER_SCAN_DRAG_START.x, CHARACTER_SCAN_DRAG_START.y),
+                ),
+                grid,
+            )
+            drag_end = self._clamp_box_point(
+                self._point(
+                    "character_list.scroll_end",
+                    (CHARACTER_SCAN_DRAG_END.x, CHARACTER_SCAN_DRAG_END.y),
+                ),
+                grid,
+            )
+            self._event(
+                "inventory_scan.character_avatar_drag",
+                "拖动育成马娘列表以扫描后续头像",
+                screen=screen_index + 1,
+                start=[drag_start.x, drag_start.y],
+                end=[drag_end.x, drag_end.y],
+                duration_ms=CHARACTER_SCAN_DRAG_DURATION_MS,
+            )
+            backend.drag(
+                drag_start,
+                drag_end,
+                duration_ms=CHARACTER_SCAN_DRAG_DURATION_MS,
+            )
+            previous_grid_hash = grid_hash
+            time.sleep(self.settle_seconds)
+        if not result.stopped_reason:
+            result.stopped_reason = "max_screens"
+        return self._finish_scan_result(result)
 
     @staticmethod
     def _first_dict(data: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any] | None:
@@ -689,6 +860,521 @@ class VisionInventoryScanner:
                     result.warnings.append(f"关闭支援卡详情页失败：{exc}")
         if not result.stopped_reason:
             result.stopped_reason = "completed"
+        return self._finish_scan_result(result)
+
+    def _hall_detail_prompt(self) -> tuple[str, str]:
+        system = (
+            "你是《赛马娘》日语客户端的殿堂马娘详情页抽取器。当前必须读取“継承”页签，而不是スキル或育成情報页。"
+            "只读取当前详情弹窗，忽略右侧模糊菜单。只返回紧凑 JSON，不要 Markdown、解释或推理过程。固定结构："
+            '{"page_type":"uma_detail","hall_of_fame":{"display_name":"马娘本名","variant":"[皮肤标题]","rank":"UF6","rating":52155,"factors":[{"name":"因子名","stars":1,"kind":"blue/red/green/white"}],"confidence":0.0},"confidence":0.0}。'
+            "display_name 只填马娘本名，variant 填顶部方括号内的皮肤标题。"
+            "factors 只读取“因子”区域里实际可见的因子名称和点亮星数：蓝色为基础能力因子，红色为适性因子，绿色为固有/unique 因子，白色为普通因子；不要猜测被遮挡的内容。"
+            "rank 读取顶部评价等级，rating 读取顶部整数评价点；看不清时 rank 留空、rating 填 0。"
+        )
+        return system, "读取当前殿堂马娘的“継承”页因子列表并严格返回 JSON。"
+
+    @staticmethod
+    def _hall_payload(data: dict[str, Any]) -> dict[str, Any] | None:
+        raw = VisionInventoryScanner._first_dict(
+            data,
+            ("hall_of_fame", "uma_detail", "character", "entry", "data"),
+        )
+        if raw is not None:
+            return dict(raw)
+        value = data.get("hall_of_fame", data.get("character"))
+        if isinstance(value, str) and value.strip():
+            return {
+                "display_name": value.strip(),
+                "variant": data.get("variant", ""),
+                "rank": data.get("rank", ""),
+                "rating": data.get("rating", 0),
+                "factors": data.get("factors", []),
+            }
+        if isinstance(data.get("display_name"), str):
+            return dict(data)
+        return None
+
+    @staticmethod
+    def _normalize_factors(value: Any) -> list[dict[str, Any]]:
+        if not isinstance(value, list):
+            return []
+        factors: list[dict[str, Any]] = []
+        for item in value:
+            if isinstance(item, str) and item.strip():
+                factors.append({"name": item.strip(), "stars": 0, "kind": ""})
+                continue
+            if not isinstance(item, dict):
+                continue
+            name = str(
+                item.get("name")
+                or item.get("factor_name")
+                or item.get("factor")
+                or item.get("label")
+                or ""
+            ).strip()
+            if not name:
+                continue
+            stars_value = item.get("stars", item.get("star", item.get("level", 0)))
+            if isinstance(stars_value, str):
+                stars = stars_value.count("★") or VisionInventoryScanner._int(stars_value)
+            else:
+                stars = VisionInventoryScanner._int(stars_value)
+            factors.append(
+                {
+                    "name": name,
+                    "stars": max(0, min(3, stars)),
+                    "kind": str(item.get("kind") or item.get("type") or item.get("color") or "").strip(),
+                }
+            )
+        return factors
+
+    def _analyze_hall_detail(
+        self,
+        backend,
+        directory: Path,
+        index: int,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> tuple[dict[str, Any] | None, bool, str, Path]:
+        self._checkpoint(f"hall_detail:capture:{index + 1}")
+        captured = backend.capture_game_viewport()
+        screenshot = save_bgra_png(directory / f"scan-hall-detail-{index + 1:04d}.png", captured)
+        crop = crop_rgb_png(
+            screenshot,
+            directory / f"scan-hall-detail-{index + 1:04d}-crop.png",
+            self._box("hall_detail.crop", HALL_DETAIL_CROP),
+        )
+        ocr_hint = self._detail_ocr_hint(crop)
+        normalized_ocr = normalize_ocr_marks(ocr_hint)
+        ocr_is_detail = "ウマ娘" in normalized_ocr and "詳細" in normalized_ocr
+        last_error = "模型没有返回可用的殿堂马娘对象"
+        request_max_tokens = self.max_tokens
+        for attempt in range(self.parse_attempts):
+            self._checkpoint(f"hall_detail:llm:{index + 1}:{attempt + 1}")
+            retry_note = ""
+            if attempt:
+                retry_note = "\n上一次回复未通过结构校验；请重新读取当前图片，只返回规定的 JSON 对象，hall_of_fame 必须是对象。"
+            detail_user_prompt = user_prompt + retry_note
+            if ocr_hint:
+                detail_user_prompt += f"\nWindows OCR 辅助线索（可能有误，请与图像核对）：{ocr_hint}"
+            try:
+                data = self.llm_client.complete_json(
+                    crop,
+                    system_prompt=system_prompt,
+                    user_prompt=detail_user_prompt,
+                    max_tokens=request_max_tokens,
+                    attempts=1,
+                )
+            except Exception as exc:
+                if isinstance(exc, RunStopped):
+                    raise
+                last_error = str(exc)
+                if "达到 max_tokens" in last_error:
+                    request_max_tokens = min(4096, max(request_max_tokens * 2, request_max_tokens + 400))
+                self._event(
+                    "inventory_scan.parse_retry",
+                    "殿堂马娘详情模型解析失败，准备重试",
+                    card_index=index + 1,
+                    attempt=attempt + 1,
+                    error=last_error[:300],
+                )
+                if attempt + 1 < self.parse_attempts:
+                    time.sleep(min(0.6 * (attempt + 1), 2.0))
+                continue
+            self._checkpoint(f"hall_detail:after_llm:{index + 1}:{attempt + 1}")
+            page_type = str(data.get("page_type", "unknown")).strip().casefold()
+            model_is_detail = any(mark in page_type for mark in ("detail", "詳細", "hall", "殿堂"))
+            raw_character = self._hall_payload(data)
+            if raw_character is None or (not ocr_is_detail and not model_is_detail):
+                keys = ", ".join(str(item) for item in data.keys())
+                last_error = f"当前画面不是已标定的殿堂马娘详情页（page_type={page_type}，字段=[{keys}]）"
+                if attempt + 1 < self.parse_attempts:
+                    time.sleep(min(0.6 * (attempt + 1), 2.0))
+                continue
+            raw_character["factors"] = self._normalize_factors(
+                raw_character.get("factors", raw_character.get("factor_list", []))
+            )
+            entry = self._normalize_entry("hall_of_fame", raw_character)
+            if entry is None:
+                last_error = "殿堂马娘本名缺失、过长或结构无效"
+                self._event(
+                    "inventory_scan.parse_retry",
+                    "殿堂马娘详情结构无效，准备重试",
+                    card_index=index + 1,
+                    attempt=attempt + 1,
+                    error=last_error,
+                )
+                if attempt + 1 < self.parse_attempts:
+                    time.sleep(min(0.6 * (attempt + 1), 2.0))
+                continue
+            entry.setdefault("metadata", {})["detail_source"] = "hall_inheritance_tab"
+            return entry, True, "", screenshot
+        return None, False, last_error, screenshot
+
+    def _scan_hall_of_fame_details(
+        self,
+        account_id: str,
+        backend,
+        screenshots_dir: str | Path,
+    ) -> InventoryScanResult:
+        result = InventoryScanResult(scan_type="hall_of_fame", account_id=account_id)
+        directory = Path(screenshots_dir)
+        system_prompt, user_prompt = self._hall_detail_prompt()
+        seen: set[str] = set()
+        opened = False
+        current_entry: dict[str, Any] | None = None
+        current_error = ""
+        consecutive_failures = 0
+        try:
+            for open_attempt in range(self.page_retries):
+                self._checkpoint(f"hall_detail:open:{open_attempt + 1}")
+                self._click(
+                    backend,
+                    "hall_list.first_card",
+                    (HALL_FIRST_CARD_TARGET.x, HALL_FIRST_CARD_TARGET.y),
+                    "点击殿堂马娘列表最新一条",
+                    "hall_list",
+                )
+                time.sleep(self.settle_seconds)
+                self._click(
+                    backend,
+                    "hall_detail.inheritance_tab",
+                    (HALL_INHERITANCE_TAB_TARGET.x, HALL_INHERITANCE_TAB_TARGET.y),
+                    "切换到殿堂马娘继承页",
+                    "uma_detail",
+                )
+                time.sleep(self.settle_seconds)
+                entry, is_detail, error, screenshot = self._analyze_hall_detail(
+                    backend, directory, 0, system_prompt, user_prompt
+                )
+                if is_detail:
+                    opened = True
+                    current_entry = entry
+                    current_error = error
+                    result.screenshots.append(str(screenshot))
+                    result.screens += 1
+                    break
+                result.warnings.append(f"第 {open_attempt + 1} 次打开殿堂详情失败：{error}")
+                self._event(
+                    "inventory_scan.open_detail_retry",
+                    "进入殿堂马娘继承页失败，准备重试",
+                    scan_type="hall_of_fame",
+                    attempt=open_attempt + 1,
+                    error=error,
+                )
+                if open_attempt + 1 < self.page_retries:
+                    time.sleep(min(0.8 * (open_attempt + 1), 2.0))
+            if not opened:
+                result.stopped_reason = "could_not_open_detail"
+                result.warnings.append(f"连续 {self.page_retries} 次仍未能进入殿堂马娘详情继承页")
+                return self._finish_scan_result(result)
+
+            for index in range(self.max_screens):
+                self._checkpoint(f"hall_detail:entry:{index + 1}")
+                if current_entry is not None:
+                    identity = self._identity("hall_of_fame", current_entry)
+                    if identity in seen:
+                        result.stopped_reason = "repeated_entry_or_end"
+                        break
+                    seen.add(identity)
+                    result.records.append(current_entry)
+                    consecutive_failures = 0
+                else:
+                    consecutive_failures += 1
+                    result.warnings.append(f"第 {index + 1} 只殿堂马娘解析失败：{current_error}")
+                    self._event(
+                        "inventory_scan.card_failed",
+                        "单只殿堂马娘多次解析失败，保留警告并继续",
+                        scan_type="hall_of_fame",
+                        card_index=index + 1,
+                        consecutive_failures=consecutive_failures,
+                        error=current_error[:300],
+                    )
+                    if consecutive_failures >= self.max_consecutive_failures:
+                        result.stopped_reason = "consecutive_parse_failures"
+                        break
+                if index + 1 >= self.max_screens:
+                    result.stopped_reason = "max_cards"
+                    break
+                self._click(
+                    backend,
+                    "hall_detail.next_arrow",
+                    (HALL_NEXT_ARROW_TARGET.x, HALL_NEXT_ARROW_TARGET.y),
+                    "切换到下一只殿堂马娘",
+                    "uma_detail",
+                )
+                time.sleep(self.settle_seconds)
+                self._click(
+                    backend,
+                    "hall_detail.inheritance_tab",
+                    (HALL_INHERITANCE_TAB_TARGET.x, HALL_INHERITANCE_TAB_TARGET.y),
+                    "切换到殿堂马娘继承页",
+                    "uma_detail",
+                )
+                time.sleep(self.settle_seconds)
+                self._checkpoint(f"hall_detail:next:{index + 1}")
+                entry, is_detail, error, screenshot = self._analyze_hall_detail(
+                    backend, directory, index + 1, system_prompt, user_prompt
+                )
+                if not is_detail:
+                    result.stopped_reason = "left_detail_page"
+                    result.warnings.append(error)
+                    break
+                result.screenshots.append(str(screenshot))
+                result.screens += 1
+                current_entry = entry
+                current_error = error
+        finally:
+            if opened and not (self.control is not None and self.control.stop_requested):
+                try:
+                    self._click(
+                        backend,
+                        "hall_detail.close",
+                        (HALL_DETAIL_CLOSE_TARGET.x, HALL_DETAIL_CLOSE_TARGET.y),
+                        "关闭殿堂马娘详情页",
+                        "uma_detail",
+                    )
+                    time.sleep(min(self.settle_seconds, 0.8))
+                except RunStopped:
+                    raise
+                except Exception as exc:
+                    result.warnings.append(f"关闭殿堂马娘详情页失败：{exc}")
+        if not result.stopped_reason:
+            result.stopped_reason = "completed"
+        return self._finish_scan_result(result)
+
+    def _completed_uma_prompt(self) -> tuple[str, str]:
+        system = (
+            "你是《赛马娘》日语客户端的新种马登记抽取器。当前画面是元因子选择后的“ウマ娘詳細”弹窗，"
+            "并且停在“継承”页签，不需要进入主页或殿堂列表，也不执行任何点击。"
+            "只读取左侧马娘详情弹窗和因子列表，忽略右侧“ログ”、底部导航、菜单和无关说明。"
+            "只返回紧凑 JSON，不要 Markdown、解释或推理过程。固定结构："
+            '{"page_type":"uma_detail","hall_of_fame":{"display_name":"马娘本名","variant":"[皮肤标题]","rank":"UF6","rating":52155,"factors":[{"name":"因子名","stars":1,"kind":"blue/red/green/white"}],"confidence":0.0},"confidence":0.0}。'
+            "display_name 只填马娘本名，variant 填皮肤方括号标题。factors 读取本次结果中实际可见的因子名称与点亮星数；不要猜测被遮挡内容。"
+            "蓝色因子是基础能力，红色因子是适性，绿色因子是固有/unique，白色因子是普通/比赛因子。"
+            "rank 读取评价等级，rating 读取评价点整数；看不清时 rank 留空、rating 填 0。"
+            "若画面不是带“ウマ娘詳細”“継承”“因子”“閉じる”的弹窗，page_type 必须返回 unknown，hall_of_fame 返回 null。"
+        )
+        return system, "直接读取当前元因子选择后的马娘详细继承页，登记新种马并严格返回 JSON。"
+
+    def _uma_detail_ocr_context(self, screenshot: str | Path) -> tuple[str, str]:
+        if self.ocr_engine is None:
+            return "", ""
+        try:
+            result = self.ocr_engine.recognize(screenshot, language="ja")
+        except Exception:
+            return "", ""
+        hints: list[str] = []
+        raw_lines: list[str] = []
+        for line in result.lines:
+            text = line.text.strip()
+            if not text or "UmamusumePrettyDerby" in text:
+                continue
+            raw_lines.append(text)
+            if line.words:
+                min_x = min(word.x for word in line.words)
+                if min_x > result.image_width * 0.50:
+                    continue
+            hints.append(text)
+        return "；".join(hints[:40]), compact_ocr_text(raw_lines)
+
+    @staticmethod
+    def _is_training_result_screen_ocr(raw_text: str) -> bool:
+        normalized = normalize_ocr_marks(raw_text)
+        has_rating_value = "価点" in normalized and bool(re.search(r"\d[\d,]{3,}", normalized))
+        has_result_buttons = "詳細" in normalized and "次へ" in normalized
+        return has_rating_value or has_result_buttons
+
+    @staticmethod
+    def _is_inheritance_tab_selected(captured) -> bool:
+        bgr = captured_to_bgr(captured)
+        height, width = bgr.shape[:2]
+        center_x = round((width - 1) * TRAINING_DETAIL_INHERITANCE_TAB_TARGET.x)
+        center_y = round((height - 1) * TRAINING_DETAIL_INHERITANCE_TAB_TARGET.y)
+        radius = max(4, min(12, round(min(width, height) * 0.008)))
+        left = max(0, center_x - radius)
+        right = min(width, center_x + radius + 1)
+        top = max(0, center_y - radius)
+        bottom = min(height, center_y + radius + 1)
+        if right <= left or bottom <= top:
+            return False
+        patch = bgr[top:bottom, left:right].astype(float)
+        blue = patch[:, :, 0]
+        green = patch[:, :, 1]
+        red = patch[:, :, 2]
+        mask = (green > red * 1.25) & (green > blue * 1.15) & (green > 105)
+        return float(mask.mean()) >= 0.45
+
+    def _screen_ocr_hint(self, screenshot: str | Path, *, max_lines: int = 30) -> str:
+        if self.ocr_engine is None:
+            return ""
+        try:
+            result = self.ocr_engine.recognize(screenshot, language="ja")
+        except Exception:
+            return ""
+        hints: list[str] = []
+        for line in result.lines:
+            text = line.text.strip()
+            if not text or "UmamusumePrettyDerby" in text:
+                continue
+            if line.words:
+                min_x = min(word.x for word in line.words)
+                if min_x > result.image_width * 0.58:
+                    continue
+            hints.append(text)
+            if len(hints) >= max_lines:
+                break
+        return "；".join(hints)
+
+    def _analyze_completed_training_horse(
+        self,
+        screenshot: Path,
+        crop: Path,
+        ocr_hint: str,
+        ocr_raw: str,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> tuple[dict[str, Any] | None, str, Path]:
+        ocr_is_detail = is_uma_detail_text(ocr_raw)
+        last_error = "模型没有返回本次育成完成马娘对象"
+        request_max_tokens = self.max_tokens
+        for attempt in range(self.parse_attempts):
+            self._checkpoint(f"completed_uma:llm:{attempt + 1}")
+            retry_note = ""
+            if attempt:
+                retry_note = "\n上一次回复未通过结构校验；请重新读取当前元因子选择后的马娘详细继承页，只返回规定的 JSON 对象，hall_of_fame 必须是对象。"
+            prompt = user_prompt + retry_note
+            if ocr_hint:
+                prompt += f"\nWindows OCR 辅助线索（可能有误，请与图像核对）：{ocr_hint}"
+            try:
+                data = self.llm_client.complete_json(
+                    crop,
+                    system_prompt=system_prompt,
+                    user_prompt=prompt,
+                    max_tokens=request_max_tokens,
+                    attempts=1,
+                )
+            except Exception as exc:
+                if isinstance(exc, RunStopped):
+                    raise
+                last_error = str(exc)
+                if "达到 max_tokens" in last_error:
+                    request_max_tokens = min(4096, max(request_max_tokens * 2, request_max_tokens + 400))
+                self._event(
+                    "inventory_scan.parse_retry",
+                    "元因子详情页新种马解析失败，准备重试",
+                    attempt=attempt + 1,
+                    error=last_error[:300],
+                )
+                if attempt + 1 < self.parse_attempts:
+                    time.sleep(min(0.6 * (attempt + 1), 2.0))
+                continue
+            self._checkpoint(f"completed_uma:after_llm:{attempt + 1}")
+            page_type = str(data.get("page_type", "unknown")).strip().casefold()
+            model_is_detail = page_type in {"uma_detail", "training_completed_uma"} or any(
+                mark in page_type for mark in ("detail", "詳細", "hall", "殿堂")
+            )
+            raw_character = self._hall_payload(data)
+            if raw_character is None or (not ocr_is_detail and not model_is_detail):
+                keys = ", ".join(str(item) for item in data.keys())
+                last_error = (
+                    "当前画面不是元因子选择后的马娘详细继承页"
+                    f"（page_type={page_type}，OCR识别到详情页={ocr_is_detail}，响应字段=[{keys}]）"
+                )
+                if attempt + 1 < self.parse_attempts:
+                    time.sleep(min(0.6 * (attempt + 1), 2.0))
+                continue
+            raw_character["factors"] = self._normalize_factors(
+                raw_character.get("factors", raw_character.get("factor_list", []))
+            )
+            entry = self._normalize_entry("hall_of_fame", raw_character)
+            if entry is None:
+                last_error = "育成完成马娘本名缺失、过长或结构无效"
+                if attempt + 1 < self.parse_attempts:
+                    time.sleep(min(0.6 * (attempt + 1), 2.0))
+                continue
+            entry.setdefault("metadata", {})["detail_source"] = "training_meta_factor_detail"
+            return entry, "", screenshot
+        return None, last_error, screenshot
+
+    def scan_completed_training_horse(
+        self,
+        account_id: str,
+        backend,
+        screenshots_dir: str | Path,
+    ) -> InventoryScanResult:
+        result = InventoryScanResult(scan_type="hall_of_fame", account_id=account_id)
+        directory = Path(screenshots_dir)
+        system_prompt, user_prompt = self._completed_uma_prompt()
+        prepared: tuple[Path, Any, str, str] | None = None
+        attempts = max(3, self.page_retries)
+        for attempt in range(attempts):
+            self._checkpoint(f"completed_uma:observe:{attempt + 1}")
+            captured = backend.capture_game_viewport()
+            screenshot = save_bgra_png(
+                directory / f"scan-completed-uma-stage-{attempt + 1:02d}.png",
+                captured,
+            )
+            result.screens += 1
+            result.screenshots.append(str(screenshot))
+            ocr_hint, ocr_raw = self._uma_detail_ocr_context(screenshot)
+            if is_uma_detail_text(ocr_raw):
+                if not self._is_inheritance_tab_selected(captured):
+                    self._click(
+                        backend,
+                        "training_detail.inheritance_tab",
+                        (TRAINING_DETAIL_INHERITANCE_TAB_TARGET.x, TRAINING_DETAIL_INHERITANCE_TAB_TARGET.y),
+                        "切换到新种马“継承”页面",
+                        "uma_detail",
+                    )
+                    time.sleep(self.settle_seconds)
+                    continue
+                prepared = (screenshot, captured, ocr_hint, ocr_raw)
+                break
+            if self._is_training_result_screen_ocr(ocr_raw):
+                self._click(
+                    backend,
+                    "training_result.detail",
+                    (TRAINING_RESULT_DETAIL_TARGET.x, TRAINING_RESULT_DETAIL_TARGET.y),
+                    "点击育成结算页“詳細”重新打开马娘详情",
+                    "training_result",
+                )
+                time.sleep(self.settle_seconds)
+                continue
+            self._event(
+                "inventory_scan.meta_factor_screen_unexpected",
+                "当前画面不是元因子详情页或完成结算页，不执行点击",
+                attempt=attempt + 1,
+                ocr_excerpt=ocr_raw[:240],
+            )
+            time.sleep(min(self.settle_seconds, 0.5))
+        if prepared is None:
+            result.warnings.append(
+                f"连续 {attempts} 次未能进入元因子选择后的马娘详细继承页，已停止自动登记"
+            )
+            result.stopped_reason = "could_not_open_meta_factor_detail"
+            return self._finish_scan_result(result)
+
+        screenshot, _captured, ocr_hint, ocr_raw = prepared
+        crop = crop_rgb_png(
+            screenshot,
+            directory / "scan-completed-uma-detail-crop.png",
+            self._box("training_detail.crop", TRAINING_DETAIL_CROP),
+        )
+        entry, error, screenshot = self._analyze_completed_training_horse(
+            screenshot,
+            crop,
+            ocr_hint,
+            ocr_raw,
+            system_prompt,
+            user_prompt,
+        )
+        if entry is not None:
+            result.records.append(entry)
+            result.stopped_reason = "completed"
+        else:
+            result.warnings.append(f"元因子详情页新种马读取失败：{error}")
+            result.stopped_reason = "parse_failed"
         return self._finish_scan_result(result)
 
     @staticmethod

@@ -26,11 +26,12 @@ from uma_assistant.data.repositories import (
     StaminaInventoryRepository,
     StaminaUsageRepository,
     TaskRepository,
+    TrainerAbilityPresetRepository,
 )
 from uma_assistant.devices.base import DeviceBackendError, NormalizedPoint
 from uma_assistant.devices.click_actions import ClickExecutionResult, GameClickExecutor
 from uma_assistant.devices.registry import DeviceRegistry, build_default_registry
-from uma_assistant.domain.enums import BackendStatus, SelectionMode
+from uma_assistant.domain.enums import BackendStatus, RunStatus, SelectionMode
 from uma_assistant.domain.layout import display_mode_label, normalize_display_mode, viewport_mode_mismatch
 from uma_assistant.domain.models import (
     AssistantSettings,
@@ -43,11 +44,12 @@ from uma_assistant.domain.models import (
     OwnedSupportCard,
     ScanResult,
     StaminaItemStock,
+    TrainerAbilityAutoPreset,
 )
 from uma_assistant.runtime.event_log import EventLog
 from uma_assistant.runtime.control import ExecutionControl, RunStopped
 from uma_assistant.runtime.paths import AppPaths
-from uma_assistant.runtime.resources import bundled_catalog_package
+from uma_assistant.runtime.resources import bundled_catalog_asset_path, bundled_catalog_package
 from uma_assistant.runtime.secrets import DpapiSecretStore
 from uma_assistant.workflows.stamina import StaminaWorkflow
 
@@ -120,6 +122,7 @@ class AppService:
         self.account_library = AccountLibraryRepository(self.database)
         self.races = RaceRepository(self.database)
         self.formations = FormationRepository(self.database)
+        self.trainer_ability_presets = TrainerAbilityPresetRepository(self.database)
         self.llm_usage = LlmUsageRepository(self.database)
         self.secret_store = DpapiSecretStore(self.paths.root / "secrets")
         self.device_profiles = DeviceProfileRepository(self.database)
@@ -132,6 +135,7 @@ class AppService:
         self.stamina_workflow = StaminaWorkflow(self.stamina_inventory, self.stamina_usage)
         self._scan_control_lock = threading.RLock()
         self._character_card_catalog_cache: list[dict[str, Any]] | None = None
+        self._character_avatar_matcher_cache = None
         self._scan_control: ExecutionControl | None = None
         self._last_scan_control: dict[str, Any] | None = None
         self._task_control_lock = threading.RLock()
@@ -246,6 +250,104 @@ class AppService:
         self.save_settings(settings)
         self.event_log.write("task.control.stopped", "育成任务已停止", operation=snapshot)
         return snapshot
+
+    def complete_training_run(
+        self,
+        run_id: str,
+        result_payload: dict[str, Any] | None = None,
+        *,
+        trigger_auto_hall_scan: bool = True,
+    ) -> dict[str, Any]:
+        """Commit a completed training run and optionally import its new hall entry."""
+        run = self.runs.get(run_id)
+        if run is None:
+            raise KeyError(run_id)
+        if run["status"] == RunStatus.COMMITTED.value:
+            return {
+                "run_id": run_id,
+                "task_id": run.get("task_id", ""),
+                "account_id": run.get("account_id") or "",
+                "already_committed": True,
+                "auto_hall_scan": {"status": "skipped", "reason": "already_committed"},
+            }
+        task = self.tasks.get(run.get("task_id", ""))
+        account_id = run.get("account_id") or (task.account_id if task is not None else None)
+        if not account_id:
+            current = self.current_account()
+            if current is not None:
+                account_id = current.get("account_id")
+        self.runs.commit(run_id, dict(result_payload or {}))
+
+        auto_report: dict[str, Any] = {"status": "disabled"}
+        if trigger_auto_hall_scan and self.settings().auto_add_completed_hall:
+            try:
+                if not account_id:
+                    raise RuntimeError("当前育成运行没有可用的账号，无法登记新种马")
+                result = self.run_completed_training_hall_scan(account_id)
+                if not result.records:
+                    raise RuntimeError(f"未读取到当前育成完成种马数据：{result.stopped_reason or 'empty_result'}")
+                report = self.import_inventory_scan(result, confirm=True)
+                account_id = result.account_id or account_id or ""
+                auto_report = {
+                    "status": "completed",
+                    "scan_type": "hall_of_fame",
+                    "source": "training_meta_factor_detail",
+                    "records": len(result.records),
+                    "imported": int(report.get("imported", 0)),
+                    "entry_ids": [str(item.get("entry_id", "")) for item in result.records],
+                    "stopped_reason": result.stopped_reason,
+                }
+                self.event_log.write(
+                    "training.hall_auto_imported",
+                    "育成完成后已自动扫描当前元因子页面并登记新种马",
+                    run_id=run_id,
+                    task_id=run.get("task_id", ""),
+                    account_id=account_id,
+                    **auto_report,
+                )
+            except Exception as exc:
+                auto_report = {"status": "failed", "error": str(exc)}
+                self.event_log.write(
+                    "training.hall_auto_scan_failed",
+                    "育成完成后自动扫描种马失败，已完成结果保持提交状态",
+                    run_id=run_id,
+                    task_id=run.get("task_id", ""),
+                    account_id=account_id or "",
+                    error=str(exc),
+                )
+
+        self.event_log.write(
+            "training.run.completed",
+            "育成运行已完成并提交",
+            run_id=run_id,
+            task_id=run.get("task_id", ""),
+            account_id=account_id or "",
+            auto_hall_status=auto_report.get("status", ""),
+        )
+        return {
+            "run_id": run_id,
+            "task_id": run.get("task_id", ""),
+            "account_id": account_id or "",
+            "already_committed": False,
+            "auto_hall_scan": auto_report,
+        }
+
+    def finalize_training_round(self, task_id: str, run_id: str, outcome, result_payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        from uma_assistant.workflows.rounds import decide_next_action
+
+        task = self.tasks.get(task_id)
+        if task is None:
+            raise KeyError(task_id)
+        action, reason = decide_next_action(task, outcome)
+        report: dict[str, Any] = {"action": action.value, "reason": reason}
+        if outcome.status == "completed" and outcome.saved_safely:
+            report["run_completion"] = self.complete_training_run(
+                run_id,
+                result_payload if result_payload is not None else dict(outcome.details),
+            )
+        else:
+            report["auto_hall_scan"] = {"status": "skipped", "reason": "result_not_safely_saved"}
+        return report
 
     def _active_operation_controls(self) -> list[ExecutionControl]:
         controls: list[ExecutionControl] = []
@@ -584,7 +686,23 @@ class AppService:
         if not relative:
             return None
         candidate = self.paths.root / relative
-        return candidate if candidate.is_file() else None
+        if candidate.is_file():
+            return candidate
+        return bundled_catalog_asset_path(relative)
+
+    def character_avatar_matcher(self):
+        cached = getattr(self, "_character_avatar_matcher_cache", None)
+        if cached is not None:
+            return cached
+        from uma_assistant.recognition.character_avatars import CharacterAvatarMatcher
+
+        matcher = CharacterAvatarMatcher(
+            self.character_card_catalog(),
+            self.paths.root,
+            asset_resolver=bundled_catalog_asset_path,
+        )
+        self._character_avatar_matcher_cache = matcher
+        return matcher
 
     def match_character_card_catalog(
         self,
@@ -679,7 +797,9 @@ class AppService:
         if not relative:
             return None
         candidate = self.paths.root / relative
-        return candidate if candidate.is_file() else None
+        if candidate.is_file():
+            return candidate
+        return bundled_catalog_asset_path(relative)
 
     def settings(self) -> AssistantSettings:
         return self.settings_repo.get()
@@ -850,6 +970,74 @@ class AppService:
         target.viewport_profile_id = profile.viewport_profile_id if profile else "default"
         return target, errors
 
+    def validate_trainer_ability_preset(self, preset: TrainerAbilityAutoPreset) -> list[str]:
+        from uma_assistant.domain.trainer_abilities import trainer_ability_definition
+
+        errors: list[str] = []
+        seen: set[str] = set()
+        required_points = 0
+        for rule in preset.selected_abilities:
+            ability_id = str(rule.ability_id or "").strip()
+            definition = trainer_ability_definition(ability_id)
+            if definition is None:
+                errors.append(f"未知训练员能力：{ability_id or '空'}")
+                continue
+            if ability_id in seen:
+                errors.append(f"训练员能力重复：{definition.display_name}")
+                continue
+            seen.add(ability_id)
+            required_points += definition.required_points
+        if preset.enabled and not seen:
+            errors.append("已启用训练员能力自动发动但未选择任何能力")
+        if required_points != int(preset.required_total_points or 0):
+            errors.append("训练员能力预设所需点数合计不一致")
+        if int(preset.duration_minutes or 0) < 10 or int(preset.duration_minutes or 0) > 240:
+            errors.append("训练员能力持续时间必须在 10～240 分钟之间")
+        if preset.insufficient_points_policy not in {"pause", "disable_auto"}:
+            errors.append("训练员能力点数不足策略无效")
+        return errors
+
+    def trainer_ability_preset_for_task(self, task: MultiRoundTask) -> TrainerAbilityAutoPreset | None:
+        preset_id = str(task.trainer_ability_preset_id or "").strip()
+        return self.trainer_ability_presets.get(preset_id) if preset_id else None
+
+    def prepare_trainer_ability_for_task(
+        self,
+        task_id: str,
+        backend,
+        click_executor,
+        observer,
+        *,
+        click_start: bool = False,
+        ui_pack=None,
+        display_mode: str | None = None,
+        control=None,
+    ):
+        from uma_assistant.workflows.trainer_ability import TrainerAbilityWorkflow
+
+        task = self.tasks.get(task_id)
+        if task is None:
+            raise KeyError(task_id)
+        preset = self.trainer_ability_preset_for_task(task)
+        if preset is not None:
+            preset_errors = self.validate_trainer_ability_preset(preset)
+            if preset_errors:
+                raise ValueError("；".join(preset_errors))
+        settings = self.settings()
+        mode = normalize_display_mode(display_mode or settings.display_mode)
+        workflow = TrainerAbilityWorkflow(
+            backend,
+            click_executor,
+            observer,
+            preset,
+            ui_pack=ui_pack if ui_pack is not None else self.ui_pack(mode),
+            display_mode=mode,
+            settle_seconds=min(max(0.2, settings.scan_wait_seconds * 0.6), 1.5),
+            event_log=self.event_log,
+            control=control,
+        )
+        return workflow.prepare(click_start=click_start)
+
     def preflight(self, task: MultiRoundTask) -> PreflightResult:
         errors: list[str] = []
         if task.account_id is not None:
@@ -864,6 +1052,15 @@ class AppService:
             errors.append("未选择支援卡编成")
         if not task.inheritance_loadout_id:
             errors.append("未选择继承编成")
+        if task.trainer_ability_preset_id:
+            preset = self.trainer_ability_presets.get(task.trainer_ability_preset_id)
+            if preset is None:
+                errors.append("训练员能力自动发动预设不存在")
+            else:
+                if task.account_id and preset.account_id != task.account_id:
+                    errors.append("训练员能力预设不属于任务账号")
+                ability_errors = self.validate_trainer_ability_preset(preset)
+                errors.extend(ability_errors)
         if task.max_rounds < 1:
             errors.append("最大轮数必须大于 0")
         target, target_errors = self.resolve_target(task)
@@ -1277,6 +1474,7 @@ class AppService:
                 event_log=self.event_log,
                 control=control,
                 fingerprint_index=self.visual_fingerprint_index(),
+                character_avatar_matcher=self.character_avatar_matcher() if scan_type == "characters" else None,
                 display_mode=display_mode,
                 max_tokens=settings.scan_max_tokens,
             )
@@ -1312,19 +1510,30 @@ class AppService:
             if executor is not None:
                 executor.restore_window_position()
 
-    def run_automatic_support_card_scan(self, *, max_screens: int = 600):
+    def run_automatic_library_scan(
+        self,
+        scan_type: str = "support_cards",
+        *,
+        max_screens: int = 600,
+        expected_account_id: str | None = None,
+    ):
         from uma_assistant.recognition.inventory_scanner import InventoryScanError, VisionInventoryScanner
         from uma_assistant.recognition.windows_ocr import WindowsOcrEngine
         from uma_assistant.workflows.game_navigation import GamePageNavigator, NavigationError
 
-        control = self._acquire_scan_control("support_cards")
+        if scan_type not in {"support_cards", "characters", "hall_of_fame"}:
+            raise ValueError(f"不支持的自动库存扫描类型：{scan_type}")
+        scan_labels = {"support_cards": "支援卡", "characters": "育成马娘", "hall_of_fame": "殿堂马娘"}
+        scan_label = scan_labels[scan_type]
+        control = self._acquire_scan_control(scan_type)
         executor = None
         try:
-            control.checkpoint("support_scan:start")
+            control.checkpoint(f"{scan_type}_scan:start")
             settings = self.settings()
-            if not settings.llm_scan_enabled or not settings.llm_use_library_scan:
+            requires_llm = scan_type != "characters"
+            if requires_llm and (not settings.llm_scan_enabled or not settings.llm_use_library_scan):
                 raise InventoryScanError("库存扫描需要先在“助手设置 → AI 模型”中启用“资料库与库存扫描”")
-            if not settings.llm_base_url or not settings.llm_model:
+            if requires_llm and (not settings.llm_base_url or not settings.llm_model):
                 raise InventoryScanError("请先配置视觉模型地址和模型名称")
             backend, _device = self.connect_startup_backend()
             display_mode = normalize_display_mode(settings.display_mode)
@@ -1335,6 +1544,11 @@ class AppService:
             pack = self.ui_pack(display_mode)
             if display_mode == "portrait" and pack is None:
                 raise InventoryScanError("竖屏模式缺少已标定的竖屏 UI 素材包，已取消扫描")
+            character_matcher = self.character_avatar_matcher() if scan_type == "characters" else None
+            if scan_type == "characters" and (character_matcher is None or character_matcher.available_count <= 0):
+                raise InventoryScanError(
+                    "本地育成马娘头像目录不可用，请先运行 scripts/fetch_character_cards.py 下载头像"
+                )
             task = self.active_task()
             executor = GameClickExecutor(
                 backend,
@@ -1360,7 +1574,8 @@ class AppService:
             )
             self.event_log.write(
                 "inventory_scan.automatic_started",
-                "开始自动扫描支援卡：先确认账号，再导航到支援卡一览",
+                f"开始自动扫描{scan_label}：先确认账号，再导航到目标列表",
+                scan_type=scan_type,
                 task_id=task.task_id if task else "",
                 display_mode=display_mode,
             )
@@ -1368,14 +1583,14 @@ class AppService:
                 profile_page = navigator.goto_profile()
             except NavigationError as exc:
                 raise InventoryScanError(f"无法自动进入游戏个人资料页：{exc}") from exc
-            control.checkpoint("support_scan:profile_read")
+            control.checkpoint(f"{scan_type}_scan:profile_read")
             reader = self.account_profile_reader()
             read = reader.read(profile_page.image_path)
             for attempt in range(2):
                 if read.page == "profile" and read.trainer_id and read.trainer_name:
                     break
                 time.sleep(0.7)
-                control.checkpoint("support_scan:retry_profile_read")
+                control.checkpoint(f"{scan_type}_scan:retry_profile_read")
                 try:
                     profile_page = navigator.goto_profile()
                 except NavigationError as exc:
@@ -1394,6 +1609,10 @@ class AppService:
             if identity.status not in {"matched", "created"} or not identity.account_id:
                 raise InventoryScanError(identity.message or "无法确认当前账号")
             account_id = identity.account_id
+            if expected_account_id and account_id != expected_account_id:
+                raise InventoryScanError(
+                    "当前游戏资料页确认的账号与已完成育成任务所属账号不一致，已停止自动殿堂扫描"
+                )
             self.event_log.write(
                 "inventory_scan.account_confirmed",
                 "已通过游戏个人资料确认当前账号",
@@ -1402,17 +1621,24 @@ class AppService:
                 trainer_name=identity.trainer_name,
                 status=identity.status,
             )
+            navigation_methods = {
+                "support_cards": ("goto_support_list", "支援卡一览"),
+                "characters": ("goto_character_list", "育成马娘一览"),
+                "hall_of_fame": ("goto_hall_list", "殿堂入り马娘一览"),
+            }
+            navigation_method, target_label = navigation_methods[scan_type]
             try:
-                navigator.goto_support_list()
+                getattr(navigator, navigation_method)()
             except NavigationError as exc:
-                raise InventoryScanError(f"无法自动进入支援卡一览：{exc}") from exc
+                raise InventoryScanError(f"无法自动进入{target_label}：{exc}") from exc
             self.event_log.write(
                 "inventory_scan.navigation_completed",
-                "已进入支援卡一览，开始逐张读取详情",
+                f"已进入{target_label}，开始扫描",
+                scan_type=scan_type,
                 account_id=account_id,
             )
-            control.checkpoint("support_scan:scan_details")
-            client = self.create_llm_client(purpose="library_scan_support_cards")
+            control.checkpoint(f"{scan_type}_scan:run")
+            client = self.create_llm_client(purpose=f"library_scan_{scan_type}") if requires_llm else None
             scanner = VisionInventoryScanner(
                 client,
                 max_screens=max(1, int(max_screens)),
@@ -1427,14 +1653,15 @@ class AppService:
                 event_log=self.event_log,
                 control=control,
                 fingerprint_index=self.visual_fingerprint_index(),
+                character_avatar_matcher=character_matcher,
                 display_mode=display_mode,
                 max_tokens=settings.scan_max_tokens,
             )
-            result = scanner.scan("support_cards", account_id, backend, self.paths.screenshots_dir)
+            result = scanner.scan(scan_type, account_id, backend, self.paths.screenshots_dir)
             self.event_log.write(
                 "inventory_scan.completed",
-                "支援卡自动扫描结束",
-                scan_type="support_cards",
+                f"{scan_label}自动扫描结束",
+                scan_type=scan_type,
                 account_id=account_id,
                 screens=result.screens,
                 records=len(result.records),
@@ -1442,11 +1669,96 @@ class AppService:
                 warnings=result.warnings[:10],
                 display_mode=display_mode,
             )
-            self._finish_scan_control(control, "completed", "支援卡扫描完成")
+            self._finish_scan_control(control, "completed", f"{scan_label}扫描完成")
             return result
         except RunStopped as exc:
             self._finish_scan_control(control, "stopped", str(exc))
-            self.event_log.write("inventory_scan.stopped", "支援卡扫描已被用户停止", reason=str(exc))
+            self.event_log.write(
+                "inventory_scan.stopped",
+                f"{scan_label}扫描已被用户停止",
+                scan_type=scan_type,
+                reason=str(exc),
+            )
+            raise
+        except Exception as exc:
+            self._finish_scan_control(control, "failed", str(exc))
+            raise
+        finally:
+            if executor is not None:
+                executor.restore_window_position()
+
+    def run_automatic_support_card_scan(self, *, max_screens: int = 600):
+        return self.run_automatic_library_scan("support_cards", max_screens=max_screens)
+
+    def run_completed_training_hall_scan(self, account_id: str):
+        """Scan the just-finished Uma directly on the training completion screen."""
+        from uma_assistant.recognition.inventory_scanner import InventoryScanError, VisionInventoryScanner
+        from uma_assistant.recognition.windows_ocr import WindowsOcrEngine
+
+        if not self._account_exists(account_id):
+            raise ValueError("账号不存在")
+        control = self._acquire_scan_control("hall_of_fame")
+        executor = None
+        try:
+            control.checkpoint("completed_hall_scan:start")
+            settings = self.settings()
+            if not settings.llm_scan_enabled or not settings.llm_use_library_scan:
+                raise InventoryScanError("殿堂因子自动扫描需要先在“助手设置 → AI 模型”启用资料库扫描")
+            if not settings.llm_base_url or not settings.llm_model:
+                raise InventoryScanError("请先配置视觉模型地址和模型名称")
+            backend, _device = self.connect_startup_backend()
+            display_mode = normalize_display_mode(settings.display_mode)
+            geometry = backend.get_viewport_geometry()
+            mismatch = viewport_mode_mismatch(display_mode, geometry.width, geometry.height)
+            if mismatch:
+                raise InventoryScanError(mismatch)
+            pack = self.ui_pack(display_mode)
+            if display_mode == "portrait" and pack is None:
+                raise InventoryScanError("竖屏模式缺少已标定的竖屏 UI 素材包，已取消殿堂因子扫描")
+            client = self.create_llm_client(purpose="library_scan_completed_uma")
+            task = self.active_task()
+            executor = GameClickExecutor(
+                backend,
+                self.paths.screenshots_dir,
+                event_log=self.event_log,
+                task_id=task.task_id if task else "",
+                settle_seconds=min(max(0.1, settings.scan_wait_seconds * 0.25), 0.5),
+                control=control,
+            )
+            scanner = VisionInventoryScanner(
+                client,
+                max_screens=1,
+                settle_seconds=max(0.3, float(settings.scan_wait_seconds)),
+                model_name=settings.llm_model,
+                ocr_engine=WindowsOcrEngine(),
+                ui_pack=pack,
+                click_executor=executor,
+                parse_attempts=settings.scan_parse_attempts,
+                page_retries=max(3, settings.scan_page_retries),
+                max_consecutive_failures=settings.scan_consecutive_failures,
+                event_log=self.event_log,
+                control=control,
+                fingerprint_index=self.visual_fingerprint_index(),
+                display_mode=display_mode,
+                max_tokens=settings.scan_max_tokens,
+            )
+            result = scanner.scan_completed_training_horse(account_id, backend, self.paths.screenshots_dir)
+            self.event_log.write(
+                "inventory_scan.completed",
+                "元因子选择后的当前种马因子扫描完成",
+                scan_type="hall_of_fame",
+                account_id=account_id,
+                screens=result.screens,
+                records=len(result.records),
+                stopped_reason=result.stopped_reason,
+                warnings=result.warnings[:10],
+                detail_source="training_meta_factor_detail",
+            )
+            self._finish_scan_control(control, "completed", "育成完成种马扫描完成")
+            return result
+        except RunStopped as exc:
+            self._finish_scan_control(control, "stopped", str(exc))
+            self.event_log.write("inventory_scan.stopped", "育成完成种马扫描已被用户停止", reason=str(exc))
             raise
         except Exception as exc:
             self._finish_scan_control(control, "failed", str(exc))
@@ -1509,6 +1821,7 @@ class AppService:
                         rank=item.get("rank", ""),
                         rating=item.get("rating", 0),
                         scenario=item.get("scenario", ""),
+                        factors=list(item.get("factors") or []),
                         fingerprint=item.get("fingerprint", ""),
                         metadata=dict(item.get("metadata", {})),
                     )

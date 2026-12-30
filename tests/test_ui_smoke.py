@@ -363,10 +363,124 @@ class DesktopSmokeTests(unittest.TestCase):
                 self.assertEqual(page.vars["character_id"].get(), "char_special")
                 self.assertIn("スペシャルウィーク", page.character_dropdown.button.cget("text"))
                 self.assertIn("スペシャルドリーマー", page.character_dropdown.button.cget("text"))
+
+                page.scenario_dropdown.open_popup()
+                app.update()
+                self.assertIsNotNone(page.scenario_dropdown._popup_close_button)
+                page.scenario_dropdown._popup_close_button.invoke()
+                app.update()
+                self.assertIsNone(page.scenario_dropdown._popup)
+
+                page.character_dropdown.open_popup()
+                app.update()
+                self.assertIsNotNone(page.character_dropdown._popup)
+                app.event_generate("<ButtonPress-1>", x=5, y=5)
+                app.update()
+                self.assertIsNone(page.character_dropdown._popup)
             finally:
                 app.destroy()
         finally:
             shutil.rmtree(temp_path, ignore_errors=True)
+
+    def test_general_settings_auto_completed_hall_toggle_persists(self) -> None:
+        from uma_assistant.ui import DesktopApp
+
+        temp_path = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        temp_path.mkdir(parents=True)
+        try:
+            service = AppService(AppPaths(temp_path))
+            app = DesktopApp(service)
+            app.withdraw()
+            try:
+                app.show_page("settings")
+                app.update_idletasks()
+                page = app.pages["settings"]
+                self.assertFalse(page.auto_add_completed_hall.get())
+                page.auto_add_completed_hall.set(True)
+                page._save_settings("general", show_message=False)
+                self.assertTrue(service.settings().auto_add_completed_hall)
+                page.auto_add_completed_hall.set(False)
+                page._save_settings("general", show_message=False)
+                self.assertFalse(service.settings().auto_add_completed_hall)
+            finally:
+                app.destroy()
+        finally:
+            shutil.rmtree(temp_path, ignore_errors=True)
+
+    def test_trainer_ability_dialog_saves_and_formation_combo_lists_preset(self) -> None:
+        from uma_assistant.ui import DesktopApp
+        from uma_assistant.ui.app import TrainerAbilityPresetDialog
+
+        temp_path = Path.cwd() / ".tmp_tests" / uuid.uuid4().hex
+        temp_path.mkdir(parents=True)
+        try:
+            service = AppService(AppPaths(temp_path))
+            account_id = service.accounts.create("能力预设账号")
+            service.set_current_account(account_id)
+            app = DesktopApp(service)
+            app.attributes("-alpha", 0.0)
+            app.geometry("1240x800+0+0")
+            try:
+                app.update()
+                changed: list[str] = []
+                dialog = TrainerAbilityPresetDialog(app, service, account_id, on_changed=lambda: changed.append("changed"))
+                try:
+                    dialog.name_var.set("自动能力组合")
+                    dialog.enabled_var.set(True)
+                    dialog.duration_var.set("90")
+                    for ability_id in (
+                        "compatibility_bonus",
+                        "general_factor_lottery",
+                        "acquired_factor_boost",
+                        "race_retry_increase",
+                    ):
+                        dialog._ability_vars[ability_id].set(True)
+                    dialog._save()
+                finally:
+                    dialog._close()
+                presets = service.trainer_ability_presets.list(account_id)
+                self.assertEqual(len(presets), 1)
+                self.assertEqual(presets[0].name, "自动能力组合")
+                self.assertEqual(presets[0].required_total_points, 11)
+                self.assertEqual(presets[0].duration_minutes, 90)
+                self.assertEqual(changed, ["changed"])
+
+                app.show_page("formations")
+                app.update()
+                page = app.pages["formations"]
+                page._refresh_data()
+                self.assertIn(presets[0].preset_id, page._trainer_ability_preset_map.values())
+                self.assertTrue(page.preset_trainer_ability_combo.cget("values"))
+            finally:
+                app.destroy()
+        finally:
+            shutil.rmtree(temp_path, ignore_errors=True)
+
+    def test_global_checkbutton_theme_uses_checkmark_icons(self) -> None:
+        import tkinter as tk
+        from tkinter import ttk
+
+        from PIL import ImageTk
+
+        from uma_assistant.ui.theme import configure_styles
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            configure_styles(root)
+            style = ttk.Style(root)
+            layout = str(style.layout("TCheckbutton"))
+            self.assertIn("Warm.Checkbutton.indicator", layout)
+            self.assertEqual(len(root._uma_checkbox_icons), 4)
+            unchecked = ImageTk.getimage(root._uma_checkbox_icons[0]).convert("RGBA")
+            checked = ImageTk.getimage(root._uma_checkbox_icons[1]).convert("RGBA")
+            self.assertNotEqual(unchecked.tobytes(), checked.tobytes())
+            # Selected indicator is accent-colored with a light check mark.
+            colors = {color for _count, color in checked.getcolors(maxcolors=100000) or []}
+            self.assertTrue(any(red > 180 and green < 140 and blue < 120 and alpha > 200 for red, green, blue, alpha in colors))
+            self.assertTrue(any(red > 220 and green > 220 and blue > 220 and alpha > 200 for red, green, blue, alpha in colors))
+        finally:
+            root.destroy()
 
 
 if __name__ == "__main__":

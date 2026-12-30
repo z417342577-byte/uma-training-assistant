@@ -112,6 +112,27 @@ class StaminaRecoveryPreset:
 
 
 @dataclass(slots=True)
+class TrainerAbilityRule:
+    ability_id: str
+    display_name: str = ""
+    required_points: int = 0
+    valid_minutes: int = 12
+
+
+@dataclass(slots=True)
+class TrainerAbilityAutoPreset:
+    preset_id: str
+    account_id: str
+    name: str
+    enabled: bool = False
+    selected_abilities: list[TrainerAbilityRule] = field(default_factory=list)
+    duration_minutes: int = 60
+    required_total_points: int = 0
+    insufficient_points_policy: str = "pause"
+    updated_at: datetime = field(default_factory=utc_now)
+
+
+@dataclass(slots=True)
 class MultiRoundTask:
     task_id: str
     name: str
@@ -160,6 +181,7 @@ class AssistantSettings:
     max_wait_seconds: int = 60
     screenshot_retention_days: int = 7
     log_retention_days: int = 7
+    auto_add_completed_hall: bool = False
     active_task_id: str = ""
     current_account_id: str = ""
     llm_scan_enabled: bool = False

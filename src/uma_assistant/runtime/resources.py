@@ -44,6 +44,28 @@ def bundled_catalog_package(filename: str = "base-catalog.json") -> Path | None:
     return candidate if candidate.is_file() else None
 
 
+def bundled_catalog_asset_path(relative: str | os.PathLike[str]) -> Path | None:
+    """Resolve a packaged catalog asset relative to the runtime layout."""
+    text = os.fspath(relative).strip()
+    if not text:
+        return None
+    relative_path = Path(text)
+    if relative_path.is_absolute() or ".." in relative_path.parts:
+        return None
+    resources = bundled_resources_directory()
+    if resources is None:
+        return None
+    candidates = (
+        resources / relative_path,
+        resources.parent / relative_path,
+        resources.parent / "data" / relative_path,
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def bundled_windows_ocr_script() -> Path | None:
     resources = bundled_resources_directory()
     if resources is None:

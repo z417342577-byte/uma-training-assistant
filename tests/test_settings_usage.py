@@ -7,6 +7,7 @@ import uuid
 from types import SimpleNamespace
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from uma_assistant.domain.models import AssistantSettings
 from uma_assistant.runtime.paths import AppPaths
@@ -25,8 +26,9 @@ class SettingsAndUsageTests(unittest.TestCase):
 
     def test_usage_summary_groups_today_month_and_model(self) -> None:
         now = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc)
-        self.service.llm_usage.record(provider="deepseek", model="vision-a", purpose="account_identify", prompt_tokens=100, completion_tokens=20, total_tokens=120)
-        self.service.llm_usage.record(provider="deepseek", model="vision-a", purpose="scan", prompt_tokens=300, completion_tokens=80, total_tokens=380)
+        with patch("uma_assistant.data.repositories.utc_now", return_value=now):
+            self.service.llm_usage.record(provider="deepseek", model="vision-a", purpose="account_identify", prompt_tokens=100, completion_tokens=20, total_tokens=120)
+            self.service.llm_usage.record(provider="deepseek", model="vision-a", purpose="scan", prompt_tokens=300, completion_tokens=80, total_tokens=380)
         summary = self.service.llm_usage.summary(now)
         self.assertEqual(summary["today"]["calls"], 2)
         self.assertEqual(summary["month"]["tokens"], 500)

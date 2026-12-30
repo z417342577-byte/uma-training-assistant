@@ -38,10 +38,15 @@ HOME_PROFILE_BUTTON = (0.79, 0.145)
 HOME_MENU_BUTTON = (0.955, 0.90)
 HOME_BOTTOM_BUTTON = (0.287, 0.955)
 HOME_FORMATION_ENTRY = (0.17, 0.955)
+TRAINING_UMA_BUTTON = (0.235, 0.61)
 TRAINING_SUPPORT_BUTTON = (0.38, 0.61)
+TRAINING_HALL_BUTTON = (0.235, 0.83)
+TRAINING_UMA_LIST_BUTTON = (0.35, 0.683)
 SUPPORT_MENU_LIST_BUTTON = (0.235, 0.772)
+HALL_MENU_LIST_BUTTON = (0.3, 0.635)
 LIST_BACK_BUTTON = (0.12, 0.85)
 SUPPORT_DETAIL_CLOSE_BUTTON = (0.276, 0.923)
+UMA_DETAIL_CLOSE_BUTTON = (0.289, 0.936)
 
 
 class GamePageNavigator:
@@ -92,6 +97,10 @@ class GamePageNavigator:
 
     @staticmethod
     def combine_page_evidence(ocr_page: str, visual_page: str, visual_score: float) -> str:
+        if ocr_page == "profile":
+            return "profile"
+        if visual_page == "home_menu" and ocr_page not in {"", "unknown", "home", "home_menu"}:
+            return ocr_page
         if visual_page and visual_score >= 0.92:
             return visual_page
         if ocr_page != "unknown":
@@ -216,6 +225,9 @@ class GamePageNavigator:
             "support_card_detail": NavigationClick(
                 "navigation.detail.close", "关闭支援卡详情页", "support_detail.close", SUPPORT_DETAIL_CLOSE_BUTTON
             ),
+            "uma_detail": NavigationClick(
+                "navigation.uma_detail.close", "关闭马娘详情页", "uma_detail.close", UMA_DETAIL_CLOSE_BUTTON
+            ),
             "support_card_list": NavigationClick(
                 "navigation.support_list.back", "从支援卡列表返回上级", "support_list.back", LIST_BACK_BUTTON
             ),
@@ -227,6 +239,15 @@ class GamePageNavigator:
             ),
             "training_uma_menu": NavigationClick(
                 "navigation.training_uma_menu.home", "返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+            "character_list": NavigationClick(
+                "navigation.character_list.back", "从育成马娘一览返回", "support_list.back", LIST_BACK_BUTTON
+            ),
+            "hall_list": NavigationClick(
+                "navigation.hall_list.back", "从殿堂一览返回", "support_list.back", LIST_BACK_BUTTON
+            ),
+            "hall_menu": NavigationClick(
+                "navigation.hall_menu.home", "返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
             ),
         }.get(page)
 
@@ -260,6 +281,9 @@ class GamePageNavigator:
             "support_card_detail": NavigationClick(
                 "navigation.detail.close", "关闭支援卡详情页", "support_detail.close", SUPPORT_DETAIL_CLOSE_BUTTON
             ),
+            "uma_detail": NavigationClick(
+                "navigation.uma_detail.close", "关闭马娘详情页", "uma_detail.close", UMA_DETAIL_CLOSE_BUTTON
+            ),
         }.get(page)
 
     def goto_profile(self) -> ObservedPage:
@@ -267,3 +291,94 @@ class GamePageNavigator:
 
     def goto_support_list(self) -> ObservedPage:
         return self._run("support_card_list", self._support_list_plan)
+
+    @staticmethod
+    def _character_list_plan(page: str) -> NavigationClick | None:
+        return {
+            "profile": NavigationClick(
+                "navigation.profile.home", "确认账号后返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+            "home_menu": NavigationClick(
+                "navigation.home_menu.open_formation", "从首页进入强化编成", "home.formation_entry", HOME_FORMATION_ENTRY
+            ),
+            "home": NavigationClick(
+                "navigation.home.open_formation", "打开强化编成", "home.formation_entry", HOME_FORMATION_ENTRY
+            ),
+            "training_menu": NavigationClick(
+                "navigation.training.open_uma",
+                "打开育成马娘菜单",
+                "training.uma_button",
+                TRAINING_UMA_BUTTON,
+            ),
+            "training_uma_menu": NavigationClick(
+                "navigation.training_uma.open_list",
+                "打开育成马娘一览",
+                "training_uma_menu.list_button",
+                TRAINING_UMA_LIST_BUTTON,
+            ),
+            "support_card_detail": NavigationClick(
+                "navigation.detail.close", "关闭支援卡详情页", "support_detail.close", SUPPORT_DETAIL_CLOSE_BUTTON
+            ),
+            "uma_detail": NavigationClick(
+                "navigation.uma_detail.close", "关闭马娘详情页", "uma_detail.close", UMA_DETAIL_CLOSE_BUTTON
+            ),
+            "support_card_list": NavigationClick(
+                "navigation.support_list.back", "从支援卡列表返回上级", "support_list.back", LIST_BACK_BUTTON
+            ),
+            "support_menu": NavigationClick(
+                "navigation.support_menu.home", "返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+            "hall_list": NavigationClick(
+                "navigation.hall_list.back", "从殿堂一览返回", "support_list.back", LIST_BACK_BUTTON
+            ),
+            "hall_menu": NavigationClick(
+                "navigation.hall_menu.home", "返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+        }.get(page)
+
+    @staticmethod
+    def _hall_list_plan(page: str) -> NavigationClick | None:
+        return {
+            "profile": NavigationClick(
+                "navigation.profile.home", "确认账号后返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+            "home_menu": NavigationClick(
+                "navigation.home_menu.open_formation", "从首页进入强化编成", "home.formation_entry", HOME_FORMATION_ENTRY
+            ),
+            "home": NavigationClick(
+                "navigation.home.open_formation", "打开强化编成", "home.formation_entry", HOME_FORMATION_ENTRY
+            ),
+            "training_menu": NavigationClick(
+                "navigation.training.open_hall",
+                "打开殿堂入马娘菜单",
+                "training.hall_button",
+                TRAINING_HALL_BUTTON,
+            ),
+            "hall_menu": NavigationClick(
+                "navigation.hall_menu.open_list",
+                "打开殿堂入马娘一览",
+                "hall_menu.list_button",
+                HALL_MENU_LIST_BUTTON,
+            ),
+            "character_list": NavigationClick(
+                "navigation.character_list.back", "从育成马娘一览返回", "support_list.back", LIST_BACK_BUTTON
+            ),
+            "training_uma_menu": NavigationClick(
+                "navigation.training_uma.home", "返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+            "support_card_detail": NavigationClick(
+                "navigation.detail.close", "关闭支援卡详情页", "support_detail.close", SUPPORT_DETAIL_CLOSE_BUTTON
+            ),
+            "support_card_list": NavigationClick(
+                "navigation.support_list.back", "从支援卡列表返回上级", "support_list.back", LIST_BACK_BUTTON
+            ),
+            "support_menu": NavigationClick(
+                "navigation.support_menu.home", "返回游戏首页", "home.bottom_button", HOME_BOTTOM_BUTTON
+            ),
+        }.get(page)
+
+    def goto_character_list(self) -> ObservedPage:
+        return self._run("character_list", self._character_list_plan)
+
+    def goto_hall_list(self) -> ObservedPage:
+        return self._run("hall_list", self._hall_list_plan)

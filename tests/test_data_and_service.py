@@ -5,6 +5,7 @@ import shutil
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 from uma_assistant.data.catalog import load_catalog_package
 from uma_assistant.domain.enums import BackendStatus, SelectionMode
@@ -16,6 +17,8 @@ from uma_assistant.domain.models import (
     StaminaItemRule,
     StaminaItemStock,
     StaminaRecoveryPreset,
+    TrainerAbilityAutoPreset,
+    TrainerAbilityRule,
 )
 from uma_assistant.runtime.paths import AppPaths
 from uma_assistant.service import AppService
@@ -46,6 +49,7 @@ class DataAndServiceTests(unittest.TestCase):
             llm_scan_enabled=True,
             llm_base_url="https://llm.example.invalid/v1",
             llm_model="vision-model",
+            auto_add_completed_hall=True,
         )
         self.service.save_settings(settings)
         loaded = self.service.settings()
@@ -55,6 +59,7 @@ class DataAndServiceTests(unittest.TestCase):
         self.assertEqual(loaded.reconnect_interval_seconds, 9)
         self.assertTrue(loaded.llm_scan_enabled)
         self.assertEqual(loaded.llm_model, "vision-model")
+        self.assertTrue(loaded.auto_add_completed_hall)
 
     def test_library_fingerprints_are_exported_to_local_visual_index(self) -> None:
         self.service.account_library.upsert_support_card(
@@ -137,6 +142,123 @@ class DataAndServiceTests(unittest.TestCase):
         self.assertIsNotNone(loaded)
         self.assertTrue(loaded.stamina_recovery_preset.enabled)
         self.assertEqual(loaded.stamina_recovery_preset.per_round_limit, 2)
+
+    def test_trainer_ability_preset_round_trip_and_preflight_validation(self) -> None:
+        preset = TrainerAbilityAutoPreset(
+            preset_id="trainer_ability_test",
+            account_id=self.account_id,
+            name="因子强化组合",
+            enabled=True,
+            selected_abilities=[
+                TrainerAbilityRule("compatibility_bonus", "相性ボーナス上昇", 2, 12),
+                TrainerAbilityRule("general_factor_lottery", "汎用因子追加抽選", 4, 12),
+                TrainerAbilityRule("acquired_factor_boost", "獲得因子強化", 4, 12),
+                TrainerAbilityRule("race_retry_increase", "レース再挑戦回数増加", 1, 12),
+            ],
+            duration_minutes=90,
+            required_total_points=11,
+            insufficient_points_policy="pause",
+        )
+        self.service.trainer_ability_presets.save(preset)
+        loaded = self.service.trainer_ability_presets.get("trainer_ability_test")
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded.name, "因子强化组合")
+        self.assertEqual(loaded.required_total_points, 11)
+        self.assertEqual([item.ability_id for item in loaded.selected_abilities][-1], "race_retry_increase")
+        self.assertEqual(self.service.validate_trainer_ability_preset(loaded), [])
+
+        loaded.required_total_points = 99
+        self.assertIn("点数合计不一致", "；".join(self.service.validate_trainer_ability_preset(loaded)))
+        self.service.trainer_ability_presets.save(loaded)
+        task = MultiRoundTask(
+            task_id="task_trainer_ability",
+            name="能力预检",
+            account_id=self.account_id,
+            trainer_ability_preset_id="trainer_ability_test",
+        )
+        result = self.service.preflight(task)
+        self.assertIn("训练员能力预设所需点数合计不一致", result.errors)
+
+    def test_completed_training_run_scans_current_meta_factor_uma_without_navigation(self) -> None:
+        from uma_assistant.recognition.inventory_scanner import InventoryScanResult
+
+        settings = self.service.settings()
+        settings.auto_add_completed_hall = True
+        self.service.save_settings(settings)
+        task = MultiRoundTask(task_id="task_auto_hall", name="自动殿堂", account_id=self.account_id)
+        self.service.save_task(task)
+        run_id = self.service.runs.create_pending(task, 1, {"round": 1})
+        scan_result = InventoryScanResult(
+            scan_type="hall_of_fame",
+            account_id=self.account_id,
+            records=[
+                {
+                    "entry_id": "hall_latest",
+                    "display_name": "ナリタトップロード",
+                    "variant": "[Celestial Road]",
+                    "rank": "UF6",
+                    "rating": 52155,
+                    "scenario": "",
+                    "factors": [{"name": "スピード", "stars": 2, "kind": "blue"}],
+                    "fingerprint": "",
+                    "metadata": {"source": "hall_inheritance_scan"},
+                }
+            ],
+            screens=1,
+            stopped_reason="max_cards",
+        )
+        calls: list[tuple[tuple, dict]] = []
+
+        def fake_scan(*args, **kwargs):
+            calls.append((args, kwargs))
+            return scan_result
+
+        with patch.object(
+            self.service,
+            "run_completed_training_hall_scan",
+            side_effect=fake_scan,
+        ), patch.object(self.service, "run_automatic_library_scan") as navigation_scan:
+            report = self.service.complete_training_run(run_id, {"saved": True})
+            duplicate = self.service.complete_training_run(run_id, {"saved": True})
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], (self.account_id,))
+        self.assertEqual(calls[0][1], {})
+        navigation_scan.assert_not_called()
+        self.assertEqual(report["auto_hall_scan"]["status"], "completed")
+        self.assertEqual(report["auto_hall_scan"]["source"], "training_meta_factor_detail")
+        self.assertEqual(report["auto_hall_scan"]["imported"], 1)
+        self.assertTrue(duplicate["already_committed"])
+        entries = self.service.account_library.list_hall_of_fame(self.account_id)
+        self.assertEqual(entries[0].entry_id, "hall_latest")
+        self.assertEqual(entries[0].factors[0]["stars"], 2)
+        self.assertEqual(self.service.runs.get(run_id)["status"], "committed")
+
+    def test_auto_hall_failure_keeps_completed_run_committed(self) -> None:
+        settings = self.service.settings()
+        settings.auto_add_completed_hall = True
+        self.service.save_settings(settings)
+        task = MultiRoundTask(task_id="task_auto_fail", name="自动殿堂失败", account_id=self.account_id)
+        self.service.save_task(task)
+        run_id = self.service.runs.create_pending(task, 1, {})
+        with patch.object(self.service, "run_completed_training_hall_scan", side_effect=RuntimeError("scan failed")):
+            report = self.service.complete_training_run(run_id, {"saved": True})
+        self.assertEqual(report["auto_hall_scan"]["status"], "failed")
+        self.assertIn("scan failed", report["auto_hall_scan"]["error"])
+        self.assertEqual(self.service.runs.get(run_id)["status"], "committed")
+
+    def test_completed_training_run_skips_hall_scan_when_setting_is_disabled(self) -> None:
+        settings = self.service.settings()
+        settings.auto_add_completed_hall = False
+        self.service.save_settings(settings)
+        task = MultiRoundTask(task_id="task_auto_hall_disabled", name="关闭自动殿堂", account_id=self.account_id)
+        self.service.save_task(task)
+        run_id = self.service.runs.create_pending(task, 1, {})
+        with patch.object(self.service, "run_completed_training_hall_scan") as direct_scan:
+            report = self.service.complete_training_run(run_id, {"saved": True})
+        self.assertEqual(report["auto_hall_scan"], {"status": "disabled"})
+        direct_scan.assert_not_called()
+        self.assertEqual(self.service.runs.get(run_id)["status"], "committed")
 
     def test_verified_stamina_use_updates_account_inventory_and_counters(self) -> None:
         self.service.add_stamina_item(StaminaItemStock(self.account_id, "drink", "Drink", 3))
